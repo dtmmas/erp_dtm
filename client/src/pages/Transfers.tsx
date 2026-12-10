@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef, useMemo } from 'react'
 import { api } from '../api'
 import { useAuthStore } from '../store/auth'
 import { useConfigStore } from '../store/config'
@@ -74,8 +74,6 @@ interface TrackedProductSelection {
   productType: 'IMEI' | 'SERIAL'
   availableImeis: string[]
   availableSerials: string[]
-  selectedImeis: string[]
-  selectedSerials: string[]
 }
 
 interface Transfer {
@@ -110,6 +108,13 @@ interface TransferDetail extends Transfer {
   items: TransferDetailItem[]
 }
 
+function resolveTrackedMatch(token: string, available: string[]) {
+  const exact = available.find(value => value === token)
+  if (exact) return exact
+  const normalized = token.toLowerCase()
+  return available.find(value => value.toLowerCase() === normalized) || null
+}
+
 export default function Transfers() {
   const [view, setView] = useState<'list' | 'create'>('list')
   const [transfers, setTransfers] = useState<Transfer[]>([])
@@ -136,6 +141,8 @@ export default function Transfers() {
   const [createSearchNotice, setCreateSearchNotice] = useState('')
   const [createSearchResults, setCreateSearchResults] = useState<Product[]>([])
   const [trackedSelection, setTrackedSelection] = useState<TrackedProductSelection | null>(null)
+  const [trackedScanInput, setTrackedScanInput] = useState('')
+  const trackedScanInputRef = useRef<HTMLInputElement | null>(null)
   const [selectedTransferDetail, setSelectedTransferDetail] = useState<TransferDetail | null>(null)
   const [loadingTransferDetailId, setLoadingTransferDetailId] = useState<number | null>(null)
   const [submittingTransfer, setSubmittingTransfer] = useState(false)
@@ -308,6 +315,20 @@ export default function Transfers() {
     ? trackedSelection.availableSerials.filter(serial => !selectedSerialsInItems.includes(serial))
     : []
 
+  const trackedIdentifierLabel = trackedSelection?.productType === 'IMEI' ? 'IMEI' : 'serie'
+  const availableTrackedValues = trackedSelection?.productType === 'IMEI' ? availableTrackedImeis : availableTrackedSerials
+  const trackedAddedInTransferCount = trackedSelection
+    ? items.filter(item => {
+        if (item.productId !== trackedSelection.product.id) return false
+        return trackedSelection.productType === 'IMEI' ? Boolean(item.imei) : Boolean(item.serial)
+      }).length
+    : 0
+  const trackedMatchingAvailable = useMemo(() => {
+    const query = trackedScanInput.trim().toLowerCase()
+    if (!query) return availableTrackedValues
+    return availableTrackedValues.filter(value => value.toLowerCase().includes(query))
+  }, [availableTrackedValues, trackedScanInput])
+
   useEffect(() => {
     loadWarehouses()
     loadTransfers()
@@ -332,7 +353,68 @@ export default function Transfers() {
     setCreateSearchNotice('')
     setCreateSearchResults([])
     setTrackedSelection(null)
+    setTrackedScanInput('')
     setLoadingProductId(null)
+  }
+
+  useEffect(() => {
+    if (!trackedSelection) return
+    setTrackedScanInput('')
+    const focusTimer = window.setTimeout(() => trackedScanInputRef.current?.focus(), 80)
+    return () => window.clearTimeout(focusTimer)
+  }, [trackedSelection?.product.id, trackedSelection?.productType])
+
+  const buildTrackedItemRows = (values: string[]) => {
+    if (!trackedSelection) return []
+    return values.map(value => ({
+      productId: trackedSelection.product.id,
+      name: trackedSelection.product.name,
+      sku: trackedSelection.product.sku,
+      productCode: trackedSelection.product.productCode,
+      description: trackedSelection.product.description,
+      quantity: 1,
+      stockAtSource: 1,
+      imei: trackedSelection.productType === 'IMEI' ? value : undefined,
+      serial: trackedSelection.productType === 'SERIAL' ? value : undefined,
+      availableImeis: trackedSelection.availableImeis,
+      availableSerials: trackedSelection.availableSerials,
+    }))
+  }
+
+  const addTrackedByScan = (raw: string) => {
+    if (!trackedSelection) return
+
+    const token = String(raw || '').trim()
+    if (!token) return
+
+    const available = trackedSelection.productType === 'IMEI' ? availableTrackedImeis : availableTrackedSerials
+    const normalized = token.toLowerCase()
+    const inTransfer = trackedSelection.productType === 'IMEI'
+      ? items.some(item => item.productId === trackedSelection.product.id && String(item.imei || '').toLowerCase() === normalized)
+      : items.some(item => item.productId === trackedSelection.product.id && String(item.serial || '').toLowerCase() === normalized)
+
+    if (inTransfer) {
+      setCreateSearchNotice(`Ese ${trackedIdentifierLabel} ya está en el traslado.`)
+      setTrackedScanInput('')
+      return
+    }
+
+    const match = resolveTrackedMatch(token, available)
+    if (!match) {
+      setCreateSearchNotice(`${trackedIdentifierLabel} no encontrado en el almacén origen para este producto.`)
+      setTrackedScanInput('')
+      return
+    }
+
+    setItems(prev => [...prev, ...buildTrackedItemRows([match])])
+    setTrackedScanInput('')
+    setCreateSearchNotice(`${trackedIdentifierLabel} agregado: ${match}`)
+  }
+
+  const handleTrackedScanKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (event.key !== 'Enter') return
+    event.preventDefault()
+    addTrackedByScan(trackedScanInput)
   }
 
   const fetchProductDetail = async (productId: number) => {
@@ -370,8 +452,6 @@ export default function Transfers() {
         ...prev,
         availableImeis: Array.isArray(detail.imeis) ? detail.imeis : [],
         availableSerials: Array.isArray(detail.serials) ? detail.serials : [],
-        selectedImeis: prev.selectedImeis.filter(imei => Array.isArray(detail.imeis) && detail.imeis.includes(imei)),
-        selectedSerials: prev.selectedSerials.filter(serial => Array.isArray(detail.serials) && detail.serials.includes(serial))
       } : prev)
     }
 
@@ -441,50 +521,6 @@ export default function Transfers() {
         availableSerials: detail.serials || []
       }
     ])
-    resetCreateProductSearch()
-  }
-
-  const addTrackedItems = () => {
-    if (!trackedSelection) return
-
-    const selectedValues = trackedSelection.productType === 'IMEI'
-      ? trackedSelection.selectedImeis
-      : trackedSelection.selectedSerials
-
-    if (selectedValues.length === 0) {
-      return alert(`Seleccione al menos un ${trackedSelection.productType === 'IMEI' ? 'IMEI' : 'serie'}`)
-    }
-
-    const duplicatedSelections = selectedValues.filter(value =>
-      trackedSelection?.productType === 'IMEI'
-        ? items.some(item => item.productId === trackedSelection.product.id && item.imei === value)
-        : items.some(item => item.productId === trackedSelection.product.id && item.serial === value)
-    )
-
-    if (duplicatedSelections.length > 0) {
-      const message = `Algunos ${trackedSelection.productType === 'IMEI' ? 'IMEIs' : 'series'} ya estaban agregados en la lista. Selecciona solo identificadores nuevos para continuar.`
-      setCreateSearchNotice(message)
-      alert(message)
-      return
-    }
-
-    setItems(prev => [
-      ...prev,
-      ...selectedValues.map(value => ({
-        productId: trackedSelection.product.id,
-        name: trackedSelection.product.name,
-        sku: trackedSelection.product.sku,
-        productCode: trackedSelection.product.productCode,
-        description: trackedSelection.product.description,
-        quantity: 1,
-        stockAtSource: 1,
-        imei: trackedSelection.productType === 'IMEI' ? value : undefined,
-        serial: trackedSelection.productType === 'SERIAL' ? value : undefined,
-        availableImeis: trackedSelection.availableImeis,
-        availableSerials: trackedSelection.availableSerials
-      }))
-    ])
-
     resetCreateProductSearch()
   }
 
@@ -571,8 +607,6 @@ export default function Transfers() {
           productType: 'IMEI',
           availableImeis: productDetail.imeis || [],
           availableSerials: [],
-          selectedImeis: [],
-          selectedSerials: []
         })
         return
       }
@@ -587,8 +621,6 @@ export default function Transfers() {
           productType: 'SERIAL',
           availableImeis: [],
           availableSerials: productDetail.serials || [],
-          selectedImeis: [],
-          selectedSerials: []
         })
         return
       }
@@ -611,26 +643,6 @@ export default function Transfers() {
       }))
   }
 
-  const toggleTrackedValue = (value: string) => {
-    if (!trackedSelection) return
-
-    if (trackedSelection.productType === 'IMEI') {
-      setTrackedSelection(prev => prev ? {
-        ...prev,
-        selectedImeis: prev.selectedImeis.includes(value)
-          ? prev.selectedImeis.filter(current => current !== value)
-          : [...prev.selectedImeis, value]
-      } : prev)
-      return
-    }
-
-    setTrackedSelection(prev => prev ? {
-      ...prev,
-      selectedSerials: prev.selectedSerials.includes(value)
-        ? prev.selectedSerials.filter(current => current !== value)
-        : [...prev.selectedSerials, value]
-    } : prev)
-  }
 
   const handleSubmit = async () => {
     if (submittingTransfer) {
@@ -1067,10 +1079,10 @@ export default function Transfers() {
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: isMobileViewport ? 'stretch' : 'center', flexDirection: isMobileViewport ? 'column' : 'row', marginBottom: 10 }}>
                   <div>
                     <div style={{ fontWeight: 700 }}>
-                      Seleccionar {trackedSelection.productType === 'IMEI' ? 'IMEIs' : 'series'} para {trackedSelection.product.name}
+                      Agregar {trackedSelection.productType === 'IMEI' ? 'IMEIs' : 'series'} — {trackedSelection.product.name}
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--muted)' }}>
-                      Elija varios {trackedSelection.productType === 'IMEI' ? 'IMEIs' : 'series'} disponibles y agréguelos en una sola vez.
+                      Escanee un código a la vez (Enter). En traslado: {trackedAddedInTransferCount} · Disponibles: {availableTrackedValues.length}.
                     </div>
                   </div>
                   <button className="btn-secondary" type="button" onClick={resetCreateProductSearch} style={{ width: isMobileViewport ? '100%' : 'auto' }}>
@@ -1078,49 +1090,75 @@ export default function Transfers() {
                   </button>
                 </div>
 
-                <div style={{ maxHeight: 220, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 8, padding: 8 }}>
-                  {trackedSelection.productType === 'IMEI' && availableTrackedImeis.length === 0 && (
-                    <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                      No hay IMEIs disponibles para agregar o ya fueron seleccionados en la transferencia.
-                    </div>
-                  )}
-                  {trackedSelection.productType === 'SERIAL' && availableTrackedSerials.length === 0 && (
-                    <div style={{ color: 'var(--muted)', fontSize: 13 }}>
-                      No hay series disponibles para agregar o ya fueron seleccionadas en la transferencia.
-                    </div>
-                  )}
-
-                  {trackedSelection.productType === 'IMEI' && availableTrackedImeis.map(imei => (
-                    <label key={imei} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 4px', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={trackedSelection.selectedImeis.includes(imei)}
-                        onChange={() => toggleTrackedValue(imei)}
-                      />
-                      <span>{imei}</span>
-                    </label>
-                  ))}
-
-                  {trackedSelection.productType === 'SERIAL' && availableTrackedSerials.map(serial => (
-                    <label key={serial} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 4px', cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={trackedSelection.selectedSerials.includes(serial)}
-                        onChange={() => toggleTrackedValue(serial)}
-                      />
-                      <span>{serial}</span>
-                    </label>
-                  ))}
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', flexDirection: isMobileViewport ? 'column' : 'row' }}>
+                  <input
+                    ref={trackedScanInputRef}
+                    className="input"
+                    placeholder={`Buscar o escanear ${trackedIdentifierLabel} y presionar Enter...`}
+                    value={trackedScanInput}
+                    onChange={event => setTrackedScanInput(event.target.value)}
+                    onKeyDown={handleTrackedScanKeyDown}
+                    disabled={availableTrackedValues.length === 0}
+                    style={{ flex: '1 1 240px', width: isMobileViewport ? '100%' : 'min(360px, 100%)' }}
+                  />
+                  <MobileBarcodeScannerButton
+                    buttonLabel={`Escanear ${trackedIdentifierLabel}`}
+                    modalTitle={`Escanear ${trackedIdentifierLabel} para transferencia`}
+                    disabled={availableTrackedValues.length === 0}
+                    onDetected={value => addTrackedByScan(value)}
+                  />
                 </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: isMobileViewport ? 'stretch' : 'center', flexDirection: isMobileViewport ? 'column' : 'row', marginTop: 10 }}>
-                  <div style={{ fontSize: 13, color: 'var(--muted)' }}>
-                    Seleccionados: {trackedSelection.productType === 'IMEI' ? trackedSelection.selectedImeis.length : trackedSelection.selectedSerials.length}
+                {availableTrackedValues.length > 0 && (
+                  <div style={{ marginTop: 10 }}>
+                    <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 6 }}>
+                      {trackedScanInput.trim()
+                        ? `Coincidencias: ${trackedMatchingAvailable.length} de ${availableTrackedValues.length}`
+                        : `Disponibles en almacén (${availableTrackedValues.length}) — escriba para filtrar`}
+                    </div>
+                    <div
+                      style={{
+                        maxHeight: 220,
+                        overflowY: 'auto',
+                        border: '1px solid var(--border)',
+                        borderRadius: 8,
+                        background: 'var(--bg)',
+                      }}
+                    >
+                      {trackedMatchingAvailable.length === 0 ? (
+                        <div style={{ padding: 10, fontSize: 13, color: 'var(--muted)' }}>
+                          No hay {trackedSelection.productType === 'IMEI' ? 'IMEIs' : 'series'} que coincidan con lo escrito.
+                        </div>
+                      ) : (
+                        trackedMatchingAvailable.map(value => (
+                          <button
+                            key={value}
+                            type="button"
+                            onClick={() => addTrackedByScan(value)}
+                            style={{
+                              display: 'block',
+                              width: '100%',
+                              textAlign: 'left',
+                              padding: '8px 10px',
+                              border: 'none',
+                              borderBottom: '1px solid var(--border)',
+                              background: 'transparent',
+                              cursor: 'pointer',
+                              fontSize: 13,
+                            }}
+                            className="hover:bg-gray-100 dark:hover:bg-gray-800"
+                          >
+                            {value}
+                          </button>
+                        ))
+                      )}
+                    </div>
                   </div>
-                  <button className="btn-primary" type="button" onClick={addTrackedItems} style={{ width: isMobileViewport ? '100%' : 'auto' }}>
-                    Agregar seleccionados
-                  </button>
-                </div>
+                )}
+                {availableTrackedValues.length === 0 && (
+                  <div style={{ fontSize: 13, color: 'var(--muted)', marginTop: 8 }}>
+                    No quedan {trackedSelection.productType === 'IMEI' ? 'IMEIs' : 'series'} disponibles en el almacén origen para este producto.
+                  </div>
+                )}
               </div>
             )}
           </div>

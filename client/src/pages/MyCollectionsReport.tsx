@@ -3,6 +3,8 @@ import { getMyCollectionsReport, getSaleDetails } from '../api'
 import { useConfigStore } from '../store/config'
 import { formatDate, formatDateTime } from '../utils/date'
 import { formatMoney as formatCurrency, formatNumber } from '../utils/currency'
+import SaleItemProductMeta from '../components/SaleItemProductMeta'
+import { resolveSaleItemDescription } from '../utils/saleTicketItem'
 
 interface Collection {
   id: number
@@ -28,6 +30,14 @@ interface SaleItem {
   quantity: number
   unit_price: number
   total: number
+  imei?: string | null
+  serial?: string | null
+  product_code?: string | null
+  description?: string | null
+  alt_name?: string | null
+  generic_name?: string | null
+  batch_no?: string | null
+  expiry_date?: string | null
 }
 
 interface CollectionDetail extends Collection {
@@ -391,20 +401,30 @@ export default function MyCollectionsReport() {
                     <thead style={{ background: 'var(--bg)' }}>
                       <tr style={{ borderBottom: '1px solid var(--border)' }}>
                         <th style={{ padding: '10px 16px', textAlign: 'left', fontSize: 13 }}>Producto</th>
+                        <th style={{ padding: '10px 16px', textAlign: 'left', fontSize: 13 }}>Descripción</th>
                         <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Cant.</th>
                         <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Precio</th>
                         <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Total</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {selectedCollection.items.map(item => (
+                      {selectedCollection.items.map(item => {
+                        const itemDescription = resolveSaleItemDescription(item)
+                        return (
                         <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                          <td style={{ padding: '10px 16px' }}>{item.product_name}</td>
+                          <td style={{ padding: '10px 16px', verticalAlign: 'top' }}>
+                            <div>{item.product_name}</div>
+                            <SaleItemProductMeta item={item} showDescription={false} />
+                          </td>
+                          <td style={{ padding: '10px 16px', fontSize: 13, color: 'var(--muted)', verticalAlign: 'top', maxWidth: 280 }}>
+                            {itemDescription || '—'}
+                          </td>
                           <td style={{ padding: '10px 16px', textAlign: 'right' }}>{item.quantity}</td>
                           <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.unit_price))}</td>
                           <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.total))}</td>
                         </tr>
-                      ))}
+                        )
+                      })}
                     </tbody>
                   </table>
                 </div>

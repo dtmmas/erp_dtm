@@ -8,6 +8,10 @@ import { formatMoney as formatCurrency, formatNumber } from '../utils/currency'
 import jsPDF from 'jspdf'
 import { formatCompanyName } from '../utils/text'
 import { addLogoToPdf } from '../utils/printBranding'
+import { aggregateSalesByMethod, normalizeSalesByMethod, sumMethodBuckets } from '../utils/salesSummary'
+import SaleItemProductMeta from '../components/SaleItemProductMeta'
+import { resolveSaleItemDescription } from '../utils/saleTicketItem'
+import { appendThermalTicketItems, estimateThermalTicketHeight } from '../utils/saleTicketItem'
 
 interface Sale {
   id: number
@@ -24,6 +28,7 @@ interface Sale {
   credit_fully_paid?: number
   status?: string
   cancellation_reason?: string
+  pending_payment_method?: string | null
   seller_id?: number | null
   seller_name?: string | null
   cost_total?: number
@@ -37,6 +42,15 @@ interface SaleItem {
   quantity: number
   unit_price: number
   total: number
+  imei?: string | null
+  serial?: string | null
+  product_code?: string | null
+  description?: string | null
+  product_description?: string | null
+  alt_name?: string | null
+  generic_name?: string | null
+  batch_no?: string | null
+  expiry_date?: string | null
 }
 
 interface SaleDetail extends Sale {
@@ -52,6 +66,7 @@ interface SalesSummary {
   netTotal: number
   totalProfit: number
   cancelledCount: number
+  cancelledTotal: number
   byMethod: Record<string, number>
 }
 
@@ -63,6 +78,13 @@ interface UserSalesSummary {
   total: number
   profit: number
   cancelledCount: number
+  cancelledTotal: number
+  byMethod: {
+    CASH: number
+    CARD: number
+    DEPOSIT: number
+    CREDIT: number
+  }
 }
 
 interface UserOption {
@@ -77,6 +99,7 @@ const EMPTY_SUMMARY: SalesSummary = {
   netTotal: 0,
   totalProfit: 0,
   cancelledCount: 0,
+  cancelledTotal: 0,
   byMethod: {},
 }
 
@@ -310,7 +333,7 @@ export default function Sales() {
   const loadSales = async () => {
     setLoading(true)
     try {
-      const res = await getSales({
+      const query = {
         limit: pagination.limit,
         offset: pagination.offset,
         search: appliedFilters.search,
@@ -319,11 +342,37 @@ export default function Sales() {
         userId: appliedFilters.userId || undefined,
         paymentMethod: appliedFilters.paymentMethod !== 'ALL' ? appliedFilters.paymentMethod : undefined,
         statusFilter: appliedFilters.statusFilter,
-      })
+      }
+      const res = await getSales(query)
+      let byMethod = normalizeSalesByMethod(res.summary?.byMethod)
+      const netTotal = Number(res.summary?.netTotal || 0)
+      if (netTotal > 0.01 && sumMethodBuckets(byMethod) < 0.01) {
+        const full = await getSales({ ...query, limit: 5000, offset: 0 })
+        byMethod = aggregateSalesByMethod(full.data, appliedFilters.statusFilter)
+      }
       setSales(res.data)
       setPagination(prev => ({ ...prev, total: res.pagination.total }))
-      setSummary(res.summary ?? EMPTY_SUMMARY)
-      setByUser(Array.isArray(res.byUser) ? res.byUser : [])
+      setSummary({
+        ...EMPTY_SUMMARY,
+        ...(res.summary ?? {}),
+        netTotal,
+        cancelledTotal: Number(res.summary?.cancelledTotal || 0),
+        cancelledCount: Number(res.summary?.cancelledCount || 0),
+        records: Number(res.summary?.records || 0),
+        totalProfit: Number(res.summary?.totalProfit || 0),
+        grossTotal: Number(res.summary?.grossTotal || 0),
+        byMethod,
+      })
+      setByUser((Array.isArray(res.byUser) ? res.byUser : []).map(item => ({
+        ...item,
+        cancelledTotal: Number(item.cancelledTotal || 0),
+        byMethod: {
+          CASH: Number(item.byMethod?.CASH || 0),
+          CARD: Number(item.byMethod?.CARD || 0),
+          DEPOSIT: Number(item.byMethod?.DEPOSIT || 0),
+          CREDIT: Number(item.byMethod?.CREDIT || 0),
+        },
+      })))
     } catch (err) {
       console.error('Error loading sales:', err)
       setSummary(EMPTY_SUMMARY)
@@ -445,11 +494,7 @@ export default function Sales() {
   }
 
   const generateTicket = async (sale: SaleDetail) => {
-     // Calcular altura dinámica
-     const headerHeight = 58
-     const itemHeight = 5
-     const footerHeight = 40
-     const totalHeight = headerHeight + (sale.items.length * itemHeight) + footerHeight
+     const totalHeight = estimateThermalTicketHeight(sale.items, sale.customer_name ? 98 : 93)
      
      const doc = new jsPDF({
        orientation: 'portrait',
@@ -473,14 +518,13 @@ export default function Sales() {
      const dividerY = headerTextY + (sale.customer_name ? 25 : 20)
      doc.line(5, dividerY, 75, dividerY)
      
-     let y = dividerY + 5
-     sale.items.forEach(item => {
-       const lineTotal = item.unit_price * item.quantity
-       doc.text(`${item.product_name.substring(0, 20)}`, 5, y)
-       doc.text(`${formatNumber(Number(item.quantity), 0)} x ${formatNumber(Number(item.unit_price))}`, 50, y, { align: 'right' })
-       doc.text(formatNumber(Number(lineTotal)), 75, y, { align: 'right' })
-       y += 5
-     })
+     let y = appendThermalTicketItems(
+       doc,
+       dividerY + 5,
+       sale.items,
+       value => formatNumber(value, 0),
+       value => formatNumber(value)
+     )
  
      doc.line(5, y, 75, y)
      y += 5
@@ -588,7 +632,7 @@ export default function Sales() {
       />
       <div className="page-toolbar" style={{ marginBottom: 20 }}>
         <div>
-          <h2 style={{ margin: 0 }}>Historial General de Ventas</h2>
+          <h2 style={{ margin: 0 }}>Historial de ventas y vendedores</h2>
           <div style={{ color: 'var(--muted)', fontSize: 13, marginTop: 6 }}>
             Periodo: {appliedFilters.label} | Responsable: {appliedFilters.userId ? (userOptions.find(item => String(item.id) === appliedFilters.userId)?.name || 'Filtrado') : 'Todos'}
           </div>
@@ -711,9 +755,15 @@ export default function Sales() {
         </form>
       </div>
 
+      <p style={{ margin: '0 0 12px', color: 'var(--muted)', fontSize: '0.88rem', fontWeight: 600 }}>
+        Cada tarjeta suma solo las ventas que coinciden con el filtro actual (fecha, vendedor, método y estado).
+      </p>
+
       <div className="responsive-form-grid" style={{ marginBottom: 20 }}>
         <div style={{ background: 'var(--modal)', border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
-          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Total vendido</div>
+          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>
+            {appliedFilters.statusFilter === 'CANCELLED' ? 'Total cancelado (listado)' : 'Total vendido (listado)'}
+          </div>
           <div style={{ fontWeight: 700, fontSize: 22 }}>{formatMoney(summary.netTotal)}</div>
         </div>
         <div style={{ background: 'var(--modal)', border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
@@ -725,34 +775,44 @@ export default function Sales() {
           <div style={{ fontWeight: 700, fontSize: 22 }}>{summary.records}</div>
         </div>
         <div style={{ background: 'var(--modal)', border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
-          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Canceladas</div>
+          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Canceladas (cantidad)</div>
           <div style={{ fontWeight: 700, fontSize: 22, color: summary.cancelledCount ? '#ef4444' : 'inherit' }}>{summary.cancelledCount}</div>
+        </div>
+        <div style={{ background: 'var(--modal)', border: '1px solid rgba(239, 68, 68, 0.35)', borderRadius: 12, padding: 16 }}>
+          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Montos cancelados</div>
+          <div style={{ fontWeight: 700, fontSize: 22, color: summary.cancelledTotal ? '#ef4444' : 'inherit' }}>{formatMoney(summary.cancelledTotal)}</div>
         </div>
       </div>
 
       <div className="responsive-form-grid" style={{ marginBottom: 20 }}>
         <div style={{ background: 'var(--modal)', border: `1px solid ${getPaymentMethodStyles('CASH').borderColor}`, borderRadius: 12, padding: 16, boxShadow: `inset 4px 0 0 ${getPaymentMethodStyles('CASH').borderColor}` }}>
           <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Efectivo</div>
-          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('CASH').textColor }}>{formatMoney(summary.byMethod.CASH)}</div>
+          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('CASH').textColor }}>{formatMoney(summary.byMethod?.CASH)}</div>
         </div>
         <div style={{ background: 'var(--modal)', border: `1px solid ${getPaymentMethodStyles('DEPOSIT').borderColor}`, borderRadius: 12, padding: 16, boxShadow: `inset 4px 0 0 ${getPaymentMethodStyles('DEPOSIT').borderColor}` }}>
           <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Depósito</div>
-          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('DEPOSIT').textColor }}>{formatMoney(summary.byMethod.DEPOSIT)}</div>
+          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('DEPOSIT').textColor }}>{formatMoney(summary.byMethod?.DEPOSIT)}</div>
         </div>
         <div style={{ background: 'var(--modal)', border: `1px solid ${getPaymentMethodStyles('CARD').borderColor}`, borderRadius: 12, padding: 16, boxShadow: `inset 4px 0 0 ${getPaymentMethodStyles('CARD').borderColor}` }}>
           <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Tarjeta</div>
-          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('CARD').textColor }}>{formatMoney(summary.byMethod.CARD)}</div>
+          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('CARD').textColor }}>{formatMoney(summary.byMethod?.CARD)}</div>
         </div>
         <div style={{ background: 'var(--modal)', border: `1px solid ${getPaymentMethodStyles('CREDIT').borderColor}`, borderRadius: 12, padding: 16, boxShadow: `inset 4px 0 0 ${getPaymentMethodStyles('CREDIT').borderColor}` }}>
           <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Crédito</div>
-          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('CREDIT').textColor }}>{formatMoney(summary.byMethod.CREDIT)}</div>
+          <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('CREDIT').textColor }}>{formatMoney(summary.byMethod?.CREDIT)}</div>
         </div>
+        {Number(summary.byMethod?.PENDING || 0) > 0 && (
+          <div style={{ background: 'var(--modal)', border: `1px solid ${getPaymentMethodStyles('PENDING').borderColor}`, borderRadius: 12, padding: 16, boxShadow: `inset 4px 0 0 ${getPaymentMethodStyles('PENDING').borderColor}` }}>
+            <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Por cobrar en caja</div>
+            <div style={{ fontWeight: 700, fontSize: 22, color: getPaymentMethodStyles('PENDING').textColor }}>{formatMoney(summary.byMethod?.PENDING)}</div>
+          </div>
+        )}
       </div>
 
       {isAdmin && (
         <div style={{ marginBottom: 20, background: 'var(--modal)', border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
-            <h3 style={{ margin: 0 }}>Ventas por Usuario</h3>
+            <h3 style={{ margin: 0 }}>Historial por vendedor</h3>
             <div style={{ color: 'var(--muted)', fontSize: 13 }}>
               Resumen del mismo periodo filtrado
             </div>
@@ -770,8 +830,13 @@ export default function Sales() {
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8, fontSize: '0.9rem' }}>
                       <div><span style={{ color: 'var(--muted)' }}>Ventas:</span> {item.salesCount}</div>
                       <div><span style={{ color: 'var(--muted)' }}>Canceladas:</span> {item.cancelledCount}</div>
-                      <div><span style={{ color: 'var(--muted)' }}>Total:</span> <strong>{formatMoney(item.total)}</strong></div>
-                      <div><span style={{ color: 'var(--muted)' }}>Utilidad:</span> <strong style={{ color: '#22c55e' }}>{formatMoney(item.profit)}</strong></div>
+                      <div><span style={{ color: 'var(--muted)' }}>Total vendido:</span> <strong>{formatMoney(item.total)}</strong></div>
+                      <div><span style={{ color: 'var(--muted)' }}>Monto cancelado:</span> <strong style={{ color: '#ef4444' }}>{formatMoney(item.cancelledTotal)}</strong></div>
+                      <div><span style={{ color: 'var(--muted)' }}>Efectivo:</span> {formatMoney(item.byMethod?.CASH)}</div>
+                      <div><span style={{ color: 'var(--muted)' }}>Tarjeta:</span> {formatMoney(item.byMethod?.CARD)}</div>
+                      <div><span style={{ color: 'var(--muted)' }}>Depósito:</span> {formatMoney(item.byMethod?.DEPOSIT)}</div>
+                      <div><span style={{ color: 'var(--muted)' }}>Crédito:</span> {formatMoney(item.byMethod?.CREDIT)}</div>
+                      <div style={{ gridColumn: '1 / -1' }}><span style={{ color: 'var(--muted)' }}>Utilidad:</span> <strong style={{ color: '#22c55e' }}>{formatMoney(item.profit)}</strong></div>
                     </div>
                   </div>
                 ))
@@ -782,17 +847,22 @@ export default function Sales() {
             <table style={{ width: '100%', borderCollapse: 'collapse' }}>
               <thead>
                 <tr style={{ borderBottom: '1px solid var(--border)' }}>
-                  <th style={{ padding: 12, textAlign: 'left' }}>Responsable</th>
+                  <th style={{ padding: 12, textAlign: 'left' }}>Vendedor</th>
                   <th style={{ padding: 12, textAlign: 'right' }}>Ventas</th>
-                  <th style={{ padding: 12, textAlign: 'right' }}>Total</th>
-                  <th style={{ padding: 12, textAlign: 'right' }}>Utilidad</th>
+                  <th style={{ padding: 12, textAlign: 'right' }}>Total vendido</th>
+                  <th style={{ padding: 12, textAlign: 'right' }}>Efectivo</th>
+                  <th style={{ padding: 12, textAlign: 'right' }}>Tarjeta</th>
+                  <th style={{ padding: 12, textAlign: 'right' }}>Depósito</th>
+                  <th style={{ padding: 12, textAlign: 'right' }}>Crédito</th>
                   <th style={{ padding: 12, textAlign: 'right' }}>Canceladas</th>
+                  <th style={{ padding: 12, textAlign: 'right' }}>Monto cancelado</th>
+                  <th style={{ padding: 12, textAlign: 'right' }}>Utilidad</th>
                 </tr>
               </thead>
               <tbody>
                 {byUser.length === 0 ? (
                   <tr>
-                    <td colSpan={5} style={{ padding: 18, textAlign: 'center', color: 'var(--muted)' }}>
+                    <td colSpan={10} style={{ padding: 18, textAlign: 'center', color: 'var(--muted)' }}>
                       No hay datos por usuario para este filtro.
                     </td>
                   </tr>
@@ -802,8 +872,13 @@ export default function Sales() {
                       <td style={{ padding: 12 }}>{item.userName}</td>
                       <td style={{ padding: 12, textAlign: 'right' }}>{item.salesCount}</td>
                       <td style={{ padding: 12, textAlign: 'right', fontWeight: 600 }}>{formatMoney(item.total)}</td>
-                      <td style={{ padding: 12, textAlign: 'right', color: '#22c55e', fontWeight: 600 }}>{formatMoney(item.profit)}</td>
+                      <td style={{ padding: 12, textAlign: 'right' }}>{formatMoney(item.byMethod?.CASH)}</td>
+                      <td style={{ padding: 12, textAlign: 'right' }}>{formatMoney(item.byMethod?.CARD)}</td>
+                      <td style={{ padding: 12, textAlign: 'right' }}>{formatMoney(item.byMethod?.DEPOSIT)}</td>
+                      <td style={{ padding: 12, textAlign: 'right' }}>{formatMoney(item.byMethod?.CREDIT)}</td>
                       <td style={{ padding: 12, textAlign: 'right' }}>{item.cancelledCount}</td>
+                      <td style={{ padding: 12, textAlign: 'right', color: item.cancelledTotal ? '#ef4444' : 'inherit' }}>{formatMoney(item.cancelledTotal)}</td>
+                      <td style={{ padding: 12, textAlign: 'right', color: '#22c55e', fontWeight: 600 }}>{formatMoney(item.profit)}</td>
                     </tr>
                   ))
                 )}
@@ -1109,16 +1184,27 @@ export default function Sales() {
 
                 {isMobileViewport ? (
                   <div style={{ display: 'grid', gap: 10, marginBottom: 24 }}>
-                    {selectedSale.items.map(item => (
+                    {selectedSale.items.map(item => {
+                      const itemDescription = resolveSaleItemDescription(item)
+                      return (
                       <div key={item.id} style={{ border: '1px solid var(--border)', borderRadius: 10, padding: 12, background: 'var(--bg)', display: 'grid', gap: 6 }}>
-                        <div style={{ fontWeight: 700 }}>{item.product_name}</div>
+                        <div>
+                          <div style={{ fontWeight: 700 }}>{item.product_name}</div>
+                          {itemDescription && (
+                            <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
+                              <strong>Descripción:</strong> {itemDescription}
+                            </div>
+                          )}
+                          <SaleItemProductMeta item={item} showDescription={false} />
+                        </div>
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, fontSize: '0.9rem' }}>
                           <div><span style={{ color: 'var(--muted)' }}>Cant.</span><br />{item.quantity}</div>
                           <div><span style={{ color: 'var(--muted)' }}>Precio</span><br />{formatNumber(Number(item.unit_price))}</div>
                           <div><span style={{ color: 'var(--muted)' }}>Total</span><br />{formatNumber(Number(item.total))}</div>
                         </div>
                       </div>
-                    ))}
+                      )
+                    })}
                   </div>
                 ) : (
                 <div className="table-scroll" style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden', marginBottom: 24 }}>
@@ -1126,20 +1212,30 @@ export default function Sales() {
                     <thead style={{ background: 'var(--bg)' }}>
                       <tr style={{ borderBottom: '1px solid var(--border)' }}>
                         <th style={{ padding: '10px 16px', textAlign: 'left', fontSize: 13 }}>Producto</th>
+                        <th style={{ padding: '10px 16px', textAlign: 'left', fontSize: 13 }}>Descripción</th>
                         <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Cant.</th>
                         <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Precio</th>
                         <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Total</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {selectedSale.items.map(item => (
+                      {selectedSale.items.map(item => {
+                        const itemDescription = resolveSaleItemDescription(item)
+                        return (
                         <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                          <td style={{ padding: '10px 16px' }}>{item.product_name}</td>
+                          <td style={{ padding: '10px 16px', verticalAlign: 'top' }}>
+                            <div>{item.product_name}</div>
+                            <SaleItemProductMeta item={item} showDescription={false} />
+                          </td>
+                          <td style={{ padding: '10px 16px', fontSize: 13, color: 'var(--muted)', verticalAlign: 'top', maxWidth: 280 }}>
+                            {itemDescription || '—'}
+                          </td>
                           <td style={{ padding: '10px 16px', textAlign: 'right' }}>{item.quantity}</td>
                           <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.unit_price))}</td>
                           <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.total))}</td>
                         </tr>
-                      ))}
+                        )
+                      })}
                     </tbody>
                   </table>
                 </div>

@@ -10,6 +10,17 @@ import { projectRoot, uploadsDir } from '../paths.js'
 
 const router = express.Router()
 
+function pickProductDescription(row, fallback = '') {
+  const fallbackText = String(fallback || '').trim()
+  if (fallbackText) return fallbackText
+  if (!row || typeof row !== 'object') return null
+  for (const key of ['description', 'alt_name', 'generic_name']) {
+    const value = String(row[key] || '').trim()
+    if (value) return value
+  }
+  return null
+}
+
 // #region debug-point credit-installment-mismatch-config
 let __dbgUrl = null
 try {
@@ -346,6 +357,26 @@ async function ensureSalesSchema(db) {
     await db.query('ALTER TABLE sale_items ADD COLUMN expiry_date DATE NULL')
   }
 
+  if (!(await columnExists(db, 'sale_items', 'product_description'))) {
+    await db.query('ALTER TABLE sale_items ADD COLUMN product_description TEXT NULL')
+  }
+
+  await db.query(`
+    CREATE TABLE IF NOT EXISTS erp_schema_flags (
+      flag_key VARCHAR(80) NOT NULL PRIMARY KEY,
+      applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `)
+  const [catalogDescBackfillCleared] = await db.query(
+    "SELECT flag_key FROM erp_schema_flags WHERE flag_key = 'sale_items_clear_catalog_product_description' LIMIT 1"
+  )
+  if (!catalogDescBackfillCleared.length) {
+    await db.query('UPDATE sale_items SET product_description = NULL')
+    await db.query(
+      "INSERT INTO erp_schema_flags (flag_key) VALUES ('sale_items_clear_catalog_product_description')"
+    )
+  }
+
   await db.query(`
     UPDATE sale_items si
     JOIN products p ON p.id = si.product_id
@@ -419,7 +450,8 @@ async function buildSalesContext(db) {
   }
 }
 
-function getSalesFilters(req, context, forceUserId = null) {
+function getSalesFilters(req, context, forceUserId = null, options = {}) {
+  const omitStatusFilter = Boolean(options.omitStatusFilter)
   const search = (req.query.search || '').toString().trim()
   const startDate = (req.query.startDate || '').toString().slice(0, 10)
   const endDate = (req.query.endDate || '').toString().slice(0, 10)
@@ -495,19 +527,34 @@ function getSalesFilters(req, context, forceUserId = null) {
     where.push('s.warehouse_id = ?')
     params.push(effectiveWarehouseId)
   }
-  if (statusFilter === 'CANCELLED') {
-    where.push(`COALESCE(s.status, 'COMPLETED') = 'CANCELLED'`)
-  } else if (statusFilter === 'PENDING_PAYMENT') {
-    where.push(`COALESCE(s.status, 'COMPLETED') = 'PENDING_PAYMENT'`)
-  } else if (statusFilter === 'COMPLETED') {
-    where.push(`COALESCE(s.status, 'COMPLETED') = 'COMPLETED'`)
-  } else if (statusFilter !== 'ALL') {
-    where.push(`COALESCE(s.status, 'COMPLETED') <> 'CANCELLED'`)
+  if (!omitStatusFilter) {
+    if (statusFilter === 'CANCELLED') {
+      where.push(`COALESCE(s.status, 'COMPLETED') = 'CANCELLED'`)
+    } else if (statusFilter === 'PENDING_PAYMENT') {
+      where.push(`COALESCE(s.status, 'COMPLETED') = 'PENDING_PAYMENT'`)
+    } else if (statusFilter === 'COMPLETED') {
+      where.push(`COALESCE(s.status, 'COMPLETED') = 'COMPLETED'`)
+    } else if (statusFilter !== 'ALL') {
+      where.push(`COALESCE(s.status, 'COMPLETED') <> 'CANCELLED'`)
+    }
   }
   if (paymentMethod === 'NON_CREDIT') {
-    where.push(`(COALESCE(s.payment_method, '') <> 'CREDIT' AND COALESCE(s.is_credit, 0) = 0)`)
+    where.push(`(
+      COALESCE(s.is_credit, 0) = 0
+      AND UPPER(COALESCE(s.payment_method, '')) NOT IN ('CREDIT')
+      AND NOT (
+        (COALESCE(s.status, 'COMPLETED') = 'PENDING_PAYMENT' OR UPPER(COALESCE(s.payment_method, '')) = 'PENDING')
+        AND UPPER(COALESCE(s.pending_payment_method, '')) = 'CREDIT'
+      )
+    )`)
   } else if (paymentMethod === 'CREDIT') {
-    where.push(`(s.payment_method = 'CREDIT' OR COALESCE(s.is_credit, 0) = 1)`)
+    where.push(`(
+      (s.payment_method = 'CREDIT' OR COALESCE(s.is_credit, 0) = 1)
+      OR (
+        (COALESCE(s.status, 'COMPLETED') = 'PENDING_PAYMENT' OR UPPER(COALESCE(s.payment_method, '')) = 'PENDING')
+        AND UPPER(COALESCE(s.pending_payment_method, '')) = 'CREDIT'
+      )
+    )`)
   } else if (paymentMethod === 'CREDIT_PAID') {
     where.push(`(s.payment_method = 'CREDIT' OR COALESCE(s.is_credit, 0) = 1)`)
     where.push('COALESCE(i.credit_fully_paid, 0) = 1')
@@ -525,8 +572,15 @@ function getSalesFilters(req, context, forceUserId = null) {
       )
     )`)
   } else if (['CASH', 'CARD', 'DEPOSIT', 'TRANSFER'].includes(paymentMethod)) {
-    where.push('s.payment_method = ?')
-    params.push(paymentMethod)
+    const plannedMethod = paymentMethod === 'TRANSFER' ? 'DEPOSIT' : paymentMethod
+    where.push(`(
+      s.payment_method = ?
+      OR (
+        (COALESCE(s.status, 'COMPLETED') = 'PENDING_PAYMENT' OR UPPER(COALESCE(s.payment_method, '')) = 'PENDING')
+        AND UPPER(COALESCE(s.pending_payment_method, '')) = ?
+      )
+    )`)
+    params.push(plannedMethod, plannedMethod)
   }
 
   return {
@@ -546,6 +600,61 @@ function getSalesFilters(req, context, forceUserId = null) {
              s.created_at DESC`
         : 'ORDER BY s.created_at DESC',
   }
+}
+
+function getSalePaymentMethodBucketExpr() {
+  return `CASE
+    WHEN s.payment_method = 'CREDIT' OR COALESCE(s.is_credit, 0) = 1 THEN 'CREDIT'
+    WHEN COALESCE(s.status, 'COMPLETED') = 'PENDING_PAYMENT'
+      OR UPPER(COALESCE(s.payment_method, '')) = 'PENDING' THEN
+      CASE UPPER(COALESCE(s.pending_payment_method, ''))
+        WHEN 'CREDIT' THEN 'CREDIT'
+        WHEN 'CARD' THEN 'CARD'
+        WHEN 'DEPOSIT' THEN 'DEPOSIT'
+        WHEN 'CASH' THEN 'CASH'
+        ELSE 'PENDING'
+      END
+    WHEN UPPER(COALESCE(s.payment_method, '')) = 'TRANSFER' THEN 'DEPOSIT'
+    WHEN UPPER(COALESCE(s.payment_method, '')) IN ('CASH', 'CARD', 'DEPOSIT') THEN UPPER(s.payment_method)
+    ELSE UPPER(COALESCE(s.payment_method, 'OTHER'))
+  END`
+}
+
+function finalizeMethodBuckets(summaryByMethodRows) {
+  const buckets = { CASH: 0, CARD: 0, DEPOSIT: 0, CREDIT: 0, PENDING: 0, OTHER: 0 }
+  for (const row of summaryByMethodRows || []) {
+    const key = String(row.payment_method || '').toUpperCase()
+    const amount = Number(row.net_total || 0)
+    if (Object.prototype.hasOwnProperty.call(buckets, key)) buckets[key] += amount
+    else buckets.OTHER += amount
+  }
+  return buckets
+}
+
+function getSalesStatusFilter(req) {
+  return (req.query.statusFilter || 'ACTIVE').toString().trim().toUpperCase()
+}
+
+function getSaleAmountCaseExpr(statusFilter) {
+  const cancelled = `COALESCE(s.status, 'COMPLETED') = 'CANCELLED'`
+  if (statusFilter === 'CANCELLED') {
+    return `CASE WHEN ${cancelled} THEN s.total ELSE 0 END`
+  }
+  if (statusFilter === 'ALL') {
+    return 's.total'
+  }
+  return `CASE WHEN ${cancelled} THEN 0 ELSE s.total END`
+}
+
+function getSaleProfitCaseExpr(statusFilter) {
+  const cancelled = `COALESCE(s.status, 'COMPLETED') = 'CANCELLED'`
+  if (statusFilter === 'CANCELLED') {
+    return '0'
+  }
+  if (statusFilter === 'ALL') {
+    return `CASE WHEN ${cancelled} THEN 0 ELSE COALESCE(calc.profit, 0) END`
+  }
+  return `CASE WHEN ${cancelled} THEN 0 ELSE COALESCE(calc.profit, 0) END`
 }
 
 function buildSalesSelect(context, canSeeProfit) {
@@ -628,7 +737,10 @@ router.get('/', authMiddleware, async (req, res) => {
     await ensureSalesSchema(pool)
     const context = await buildSalesContext(pool)
     const canSeeProfit = req.user?.role === 'ADMIN'
+    const statusFilter = getSalesStatusFilter(req)
     const { whereClause, params, orderByClause } = getSalesFilters(req, context)
+    const amountExpr = getSaleAmountCaseExpr(statusFilter)
+    const profitExpr = getSaleProfitCaseExpr(statusFilter)
     const query = `
       ${buildSalesSelect(context, canSeeProfit)}
       ${whereClause}
@@ -648,13 +760,16 @@ router.get('/', authMiddleware, async (req, res) => {
     const [countRows] = await pool.query(countQuery, params)
     const totalRecords = Number(countRows?.[0]?.total || 0)
 
+    const paymentBucketExpr = getSalePaymentMethodBucketExpr()
+    const cancelledExpr = `COALESCE(s.status, 'COMPLETED') = 'CANCELLED'`
     const [summaryRows] = await pool.query(
       `
         SELECT COUNT(*) AS records,
                COALESCE(SUM(s.total), 0) AS gross_total,
-               COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 0 ELSE s.total END), 0) AS net_total,
-               COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 0 ELSE COALESCE(calc.profit, 0) END), 0) AS total_profit,
-               COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_count
+               COALESCE(SUM(${amountExpr}), 0) AS net_total,
+               COALESCE(SUM(${profitExpr}), 0) AS total_profit,
+               COALESCE(SUM(CASE WHEN ${cancelledExpr} THEN 1 ELSE 0 END), 0) AS cancelled_count,
+               COALESCE(SUM(CASE WHEN ${cancelledExpr} THEN s.total ELSE 0 END), 0) AS cancelled_total
         FROM sales s
         ${context.baseJoins}
         ${context.sellerJoin}
@@ -666,23 +781,38 @@ router.get('/', authMiddleware, async (req, res) => {
     const [summaryByMethodRows] = await pool.query(
       `
         SELECT
-          CASE
-            WHEN s.payment_method = 'CREDIT' OR COALESCE(s.is_credit, 0) = 1 THEN 'CREDIT'
-            ELSE COALESCE(s.payment_method, 'N/D')
-          END AS payment_method,
-          COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 0 ELSE s.total END), 0) AS net_total
+          ${paymentBucketExpr} AS payment_method,
+          COALESCE(SUM(${amountExpr}), 0) AS net_total
         FROM sales s
         ${context.baseJoins}
         ${context.sellerJoin}
         ${whereClause}
-        GROUP BY
-          CASE
-            WHEN s.payment_method = 'CREDIT' OR COALESCE(s.is_credit, 0) = 1 THEN 'CREDIT'
-            ELSE COALESCE(s.payment_method, 'N/D')
-          END
+        GROUP BY ${paymentBucketExpr}
       `,
       params
     )
+
+    let cancelledCount = Number(summaryRows?.[0]?.cancelled_count || 0)
+    let cancelledTotal = Number(summaryRows?.[0]?.cancelled_total || 0)
+    if (statusFilter !== 'CANCELLED' && statusFilter !== 'ALL') {
+      const { whereClause: baseWhereClause, params: baseParams } = getSalesFilters(req, context, null, { omitStatusFilter: true })
+      const cancelledWhereClause = baseWhereClause
+        ? `${baseWhereClause} AND ${cancelledExpr}`
+        : `WHERE ${cancelledExpr}`
+      const [cancelledSummaryRows] = await pool.query(
+        `
+          SELECT COALESCE(COUNT(*), 0) AS cancelled_count,
+                 COALESCE(SUM(s.total), 0) AS cancelled_total
+          FROM sales s
+          ${context.baseJoins}
+          ${context.sellerJoin}
+          ${cancelledWhereClause}
+        `,
+        baseParams
+      )
+      cancelledCount = Number(cancelledSummaryRows?.[0]?.cancelled_count || 0)
+      cancelledTotal = Number(cancelledSummaryRows?.[0]?.cancelled_total || 0)
+    }
 
     const byUserRows = canSeeProfit
       ? (await pool.query(
@@ -691,9 +821,14 @@ router.get('/', authMiddleware, async (req, res) => {
                    ${context.sellerNameExpr} AS user_name,
                    COUNT(*) AS sales_count,
                    COALESCE(SUM(s.total), 0) AS gross_total,
-                   COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 0 ELSE s.total END), 0) AS total,
-                   COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 0 ELSE COALESCE(calc.profit, 0) END), 0) AS profit,
-                   COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_count
+                   COALESCE(SUM(${amountExpr}), 0) AS total,
+                   COALESCE(SUM(${profitExpr}), 0) AS profit,
+                   COALESCE(SUM(CASE WHEN ${cancelledExpr} THEN 1 ELSE 0 END), 0) AS cancelled_count,
+                   COALESCE(SUM(CASE WHEN ${cancelledExpr} THEN s.total ELSE 0 END), 0) AS cancelled_total,
+                   COALESCE(SUM(CASE WHEN (${paymentBucketExpr}) = 'CASH' THEN (${amountExpr}) ELSE 0 END), 0) AS cash_total,
+                   COALESCE(SUM(CASE WHEN (${paymentBucketExpr}) = 'CARD' THEN (${amountExpr}) ELSE 0 END), 0) AS card_total,
+                   COALESCE(SUM(CASE WHEN (${paymentBucketExpr}) = 'DEPOSIT' THEN (${amountExpr}) ELSE 0 END), 0) AS deposit_total,
+                   COALESCE(SUM(CASE WHEN (${paymentBucketExpr}) = 'CREDIT' THEN (${amountExpr}) ELSE 0 END), 0) AS credit_total
             FROM sales s
             ${context.baseJoins}
             ${context.sellerJoin}
@@ -704,6 +839,36 @@ router.get('/', authMiddleware, async (req, res) => {
           params
         ))[0]
       : []
+
+    let cancelledByUserMap = new Map()
+    if (canSeeProfit && statusFilter !== 'CANCELLED' && statusFilter !== 'ALL') {
+      const { whereClause: baseWhereClause, params: baseParams } = getSalesFilters(req, context, null, { omitStatusFilter: true })
+      const cancelledWhereClause = baseWhereClause
+        ? `${baseWhereClause} AND ${cancelledExpr}`
+        : `WHERE ${cancelledExpr}`
+      const [cancelledByUserRows] = await pool.query(
+        `
+          SELECT ${context.sellerIdExpr} AS user_id,
+                 COALESCE(COUNT(*), 0) AS cancelled_count,
+                 COALESCE(SUM(s.total), 0) AS cancelled_total
+          FROM sales s
+          ${context.baseJoins}
+          ${context.sellerJoin}
+          ${cancelledWhereClause}
+          GROUP BY ${context.sellerIdExpr}
+        `,
+        baseParams
+      )
+      cancelledByUserMap = new Map(
+        (cancelledByUserRows || []).map(row => [
+          String(row.user_id ?? 'null'),
+          {
+            cancelledCount: Number(row.cancelled_count || 0),
+            cancelledTotal: Number(row.cancelled_total || 0),
+          },
+        ])
+      )
+    }
 
     return res.json({
       data: rows,
@@ -717,23 +882,29 @@ router.get('/', authMiddleware, async (req, res) => {
         grossTotal: Number(summaryRows?.[0]?.gross_total || 0),
         netTotal: Number(summaryRows?.[0]?.net_total || 0),
         totalProfit: canSeeProfit ? Number(summaryRows?.[0]?.total_profit || 0) : 0,
-        cancelledCount: Number(summaryRows?.[0]?.cancelled_count || 0),
-        byMethod: Object.fromEntries(
-          (summaryByMethodRows || []).map(row => [
-            row.payment_method || 'N/D',
-            Number(row.net_total || 0),
-          ])
-        ),
+        cancelledCount,
+        cancelledTotal,
+        byMethod: finalizeMethodBuckets(summaryByMethodRows),
       },
-      byUser: (byUserRows || []).map(row => ({
-        userId: row.user_id ? Number(row.user_id) : null,
-        userName: row.user_name || 'SIN USUARIO',
-        salesCount: Number(row.sales_count || 0),
-        grossTotal: Number(row.gross_total || 0),
-        total: Number(row.total || 0),
-        profit: Number(row.profit || 0),
-        cancelledCount: Number(row.cancelled_count || 0),
-      })),
+      byUser: (byUserRows || []).map(row => {
+        const cancelledStats = cancelledByUserMap.get(String(row.user_id ?? 'null'))
+        return {
+          userId: row.user_id ? Number(row.user_id) : null,
+          userName: row.user_name || 'SIN USUARIO',
+          salesCount: Number(row.sales_count || 0),
+          grossTotal: Number(row.gross_total || 0),
+          total: Number(row.total || 0),
+          profit: Number(row.profit || 0),
+          cancelledCount: cancelledStats ? cancelledStats.cancelledCount : Number(row.cancelled_count || 0),
+          cancelledTotal: cancelledStats ? cancelledStats.cancelledTotal : Number(row.cancelled_total || 0),
+          byMethod: {
+            CASH: Number(row.cash_total || 0),
+            CARD: Number(row.card_total || 0),
+            DEPOSIT: Number(row.deposit_total || 0),
+            CREDIT: Number(row.credit_total || 0),
+          },
+        }
+      }),
     })
   } catch (err) {
     console.error('Sales list error:', err)
@@ -748,7 +919,10 @@ router.get('/my-report', authMiddleware, async (req, res) => {
     const pool = await getPool()
     await ensureSalesSchema(pool)
     const context = await buildSalesContext(pool)
-    const { whereClause, params, orderByClause } = getSalesFilters(req, context, Number(req.user?.id || 0))
+    const forceUserId = Number(req.user?.id || 0)
+    const statusFilter = getSalesStatusFilter(req)
+    const { whereClause, params, orderByClause } = getSalesFilters(req, context, forceUserId)
+    const amountExpr = getSaleAmountCaseExpr(statusFilter)
     const query = `
       ${buildSalesSelect(context, false)}
       ${whereClause}
@@ -766,11 +940,14 @@ router.get('/my-report', authMiddleware, async (req, res) => {
       `,
       params
     )
+    const paymentBucketExpr = getSalePaymentMethodBucketExpr()
+    const cancelledExpr = `COALESCE(s.status, 'COMPLETED') = 'CANCELLED'`
     const [summaryRows] = await pool.query(
       `
         SELECT COUNT(*) AS records,
-               COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 0 ELSE s.total END), 0) AS net_total,
-               COALESCE(SUM(CASE WHEN s.status = 'CANCELLED' THEN 1 ELSE 0 END), 0) AS cancelled_count
+               COALESCE(SUM(${amountExpr}), 0) AS net_total,
+               COALESCE(SUM(CASE WHEN ${cancelledExpr} THEN 1 ELSE 0 END), 0) AS cancelled_count,
+               COALESCE(SUM(CASE WHEN ${cancelledExpr} THEN s.total ELSE 0 END), 0) AS cancelled_total
         FROM sales s
         ${context.baseJoins}
         ${context.sellerJoin}
@@ -778,6 +955,42 @@ router.get('/my-report', authMiddleware, async (req, res) => {
       `,
       params
     )
+
+    const [summaryByMethodRows] = await pool.query(
+      `
+        SELECT
+          ${paymentBucketExpr} AS payment_method,
+          COALESCE(SUM(${amountExpr}), 0) AS net_total
+        FROM sales s
+        ${context.baseJoins}
+        ${context.sellerJoin}
+        ${whereClause}
+        GROUP BY ${paymentBucketExpr}
+      `,
+      params
+    )
+
+    let cancelledCount = Number(summaryRows?.[0]?.cancelled_count || 0)
+    let cancelledTotal = Number(summaryRows?.[0]?.cancelled_total || 0)
+    if (statusFilter !== 'CANCELLED' && statusFilter !== 'ALL') {
+      const { whereClause: baseWhereClause, params: baseParams } = getSalesFilters(req, context, forceUserId, { omitStatusFilter: true })
+      const cancelledWhereClause = baseWhereClause
+        ? `${baseWhereClause} AND ${cancelledExpr}`
+        : `WHERE ${cancelledExpr}`
+      const [cancelledSummaryRows] = await pool.query(
+        `
+          SELECT COALESCE(COUNT(*), 0) AS cancelled_count,
+                 COALESCE(SUM(s.total), 0) AS cancelled_total
+          FROM sales s
+          ${context.baseJoins}
+          ${context.sellerJoin}
+          ${cancelledWhereClause}
+        `,
+        baseParams
+      )
+      cancelledCount = Number(cancelledSummaryRows?.[0]?.cancelled_count || 0)
+      cancelledTotal = Number(cancelledSummaryRows?.[0]?.cancelled_total || 0)
+    }
 
     return res.json({
       data: rows,
@@ -789,7 +1002,9 @@ router.get('/my-report', authMiddleware, async (req, res) => {
       summary: {
         records: Number(summaryRows?.[0]?.records || 0),
         netTotal: Number(summaryRows?.[0]?.net_total || 0),
-        cancelledCount: Number(summaryRows?.[0]?.cancelled_count || 0),
+        cancelledCount,
+        cancelledTotal,
+        byMethod: finalizeMethodBuckets(summaryByMethodRows),
       },
     })
   } catch (err) {
@@ -1289,7 +1504,7 @@ router.post('/', authMiddleware, async (req, res) => {
       for (const item of items) {
         // item: { productId, quantity, price, imei, serial }
         const [productRows] = await conn.query(
-          'SELECT price, price2, price3, product_type, avg_cost, cost FROM products WHERE id = ? LIMIT 1',
+          'SELECT price, price2, price3, product_type, avg_cost, cost, description, alt_name, generic_name FROM products WHERE id = ? LIMIT 1',
           [item.productId]
         )
         const productPriceRow = productRows?.[0]
@@ -1297,6 +1512,7 @@ router.post('/', authMiddleware, async (req, res) => {
           throw new Error(`Producto no encontrado: ${item.productId}`)
         }
         const productType = String(productPriceRow.product_type || 'GENERAL').toUpperCase()
+        const productDescriptionSnapshot = pickProductDescription(productPriceRow, item.description)
 
         const requestedPrice = Number(item.price)
         const originalUnitPrice = Number(productPriceRow.price || 0)
@@ -1367,8 +1583,8 @@ router.post('/', authMiddleware, async (req, res) => {
         
         // Insertar sale_item
         await conn.query(
-          'INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, total, serial, imei, batch_no, expiry_date, original_unit_price, price_source, unit_cost_snapshot, total_cost_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [saleId, item.productId, item.quantity, item.price, itemTotal, item.serial || null, item.imei || null, item.batchNo || null, item.expiryDate || null, originalUnitPrice, priceSource, unitCostSnapshot, totalCostSnapshot]
+          'INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, total, serial, imei, batch_no, expiry_date, original_unit_price, price_source, unit_cost_snapshot, total_cost_snapshot, product_description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [saleId, item.productId, item.quantity, item.price, itemTotal, item.serial || null, item.imei || null, item.batchNo || null, item.expiryDate || null, originalUnitPrice, priceSource, unitCostSnapshot, totalCostSnapshot, productDescriptionSnapshot]
         )
 
         if (createDraft) {
@@ -1595,7 +1811,7 @@ router.put('/:id/draft', authMiddleware, async (req, res) => {
 
       for (const item of items) {
         const [productRows] = await conn.query(
-          'SELECT price, price2, price3, product_type, avg_cost, cost FROM products WHERE id = ? LIMIT 1',
+          'SELECT price, price2, price3, product_type, avg_cost, cost, description, alt_name, generic_name FROM products WHERE id = ? LIMIT 1',
           [item.productId]
         )
         const productPriceRow = productRows?.[0]
@@ -1603,6 +1819,7 @@ router.put('/:id/draft', authMiddleware, async (req, res) => {
           throw new Error(`Producto no encontrado: ${item.productId}`)
         }
         const productType = String(productPriceRow.product_type || 'GENERAL').toUpperCase()
+        const productDescriptionSnapshot = pickProductDescription(productPriceRow, item.description)
 
         const requestedPrice = Number(item.price)
         const originalUnitPrice = Number(productPriceRow.price || 0)
@@ -1668,8 +1885,8 @@ router.put('/:id/draft', authMiddleware, async (req, res) => {
         const totalCostSnapshot = Math.round(unitCostSnapshot * Number(item.quantity || 0) * 100) / 100
 
         await conn.query(
-          'INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, total, serial, imei, batch_no, expiry_date, original_unit_price, price_source, unit_cost_snapshot, total_cost_snapshot) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-          [saleId, item.productId, item.quantity, item.price, itemTotal, item.serial || null, item.imei || null, item.batchNo || null, item.expiryDate || null, originalUnitPrice, priceSource, unitCostSnapshot, totalCostSnapshot]
+          'INSERT INTO sale_items (sale_id, product_id, quantity, unit_price, total, serial, imei, batch_no, expiry_date, original_unit_price, price_source, unit_cost_snapshot, total_cost_snapshot, product_description) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+          [saleId, item.productId, item.quantity, item.price, itemTotal, item.serial || null, item.imei || null, item.batchNo || null, item.expiryDate || null, originalUnitPrice, priceSource, unitCostSnapshot, totalCostSnapshot, productDescriptionSnapshot]
         )
       }
 
@@ -2441,10 +2658,24 @@ router.get('/:id', authMiddleware, async (req, res) => {
     await ensureSalesSchema(pool)
     const context = await buildSalesContext(pool)
     const canSeeProfit = req.user?.role === 'ADMIN'
-    const ownerFilter = canSeeProfit
-      ? ''
-      : (getUserWarehouseId(req.user) ? ' AND s.warehouse_id = ?' : ' AND 1 = 0')
-    const saleParams = canSeeProfit ? [saleId] : [saleId, Number(getUserWarehouseId(req.user) || 0)]
+    const userWarehouseId = Number(getUserWarehouseId(req.user) || 0)
+    const currentUserId = Number(req.user?.id || 0)
+    let ownerFilter = ''
+    const saleParams = [saleId]
+    if (!canSeeProfit) {
+      const accessClauses = []
+      if (userWarehouseId > 0) {
+        accessClauses.push('s.warehouse_id = ?')
+        saleParams.push(userWarehouseId)
+      }
+      if (context.hasSalesUserId && currentUserId > 0) {
+        accessClauses.push('s.user_id = ?')
+        saleParams.push(currentUserId)
+      }
+      ownerFilter = accessClauses.length > 0
+        ? ` AND (${accessClauses.join(' OR ')})`
+        : ' AND 1 = 0'
+    }
     
     // Venta header
     const [saleRows] = await pool.query(
@@ -2471,10 +2702,12 @@ router.get('/:id', authMiddleware, async (req, res) => {
 
     // Items
     const [items] = await pool.query(`
-      SELECT si.*, p.name as product_name, p.sku
+      SELECT si.*, p.name AS product_name, p.sku, p.product_code,
+             NULLIF(TRIM(si.product_description), '') AS description
       FROM sale_items si
       JOIN products p ON si.product_id = p.id
       WHERE si.sale_id = ?
+      ORDER BY si.id ASC
     `, [saleId])
 
     const [installments] = await pool.query(

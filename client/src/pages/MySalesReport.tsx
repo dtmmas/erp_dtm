@@ -1,8 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
+import { Navigate } from 'react-router-dom'
 import { getMySalesReport, getSaleDetails } from '../api'
+import { useAuthStore } from '../store/auth'
 import { useConfigStore } from '../store/config'
 import { formatDate, formatDateTime } from '../utils/date'
 import { formatMoney as formatCurrency, formatNumber } from '../utils/currency'
+import { aggregateSalesByMethod, normalizeSalesByMethod, sumMethodBuckets } from '../utils/salesSummary'
+import SaleItemProductMeta from '../components/SaleItemProductMeta'
+import { resolveSaleItemDescription } from '../utils/saleTicketItem'
 
 interface Sale {
   id: number
@@ -19,6 +24,7 @@ interface Sale {
   credit_fully_paid?: number
   status?: string
   cancellation_reason?: string
+  pending_payment_method?: string | null
   seller_name?: string | null
 }
 
@@ -29,6 +35,15 @@ interface SaleItem {
   quantity: number
   unit_price: number
   total: number
+  imei?: string | null
+  serial?: string | null
+  product_code?: string | null
+  description?: string | null
+  product_description?: string | null
+  alt_name?: string | null
+  generic_name?: string | null
+  batch_no?: string | null
+  expiry_date?: string | null
 }
 
 interface SaleDetail extends Sale {
@@ -42,6 +57,8 @@ interface ReportSummary {
   records: number
   netTotal: number
   cancelledCount: number
+  cancelledTotal: number
+  byMethod: Record<string, number>
 }
 
 type PeriodMode = 'all' | 'day' | 'month' | 'year' | 'range'
@@ -52,6 +69,27 @@ const EMPTY_SUMMARY: ReportSummary = {
   records: 0,
   netTotal: 0,
   cancelledCount: 0,
+  cancelledTotal: 0,
+  byMethod: {},
+}
+
+function getPaymentMethodStyles(method?: string) {
+  if (method === 'CASH') {
+    return { borderColor: 'rgba(34, 197, 94, 0.55)', textColor: '#15803d' }
+  }
+  if (method === 'CARD') {
+    return { borderColor: 'rgba(59, 130, 246, 0.55)', textColor: '#1d4ed8' }
+  }
+  if (method === 'DEPOSIT') {
+    return { borderColor: 'rgba(245, 158, 11, 0.55)', textColor: '#b45309' }
+  }
+  if (method === 'CREDIT') {
+    return { borderColor: 'rgba(168, 85, 247, 0.55)', textColor: '#7e22ce' }
+  }
+  if (method === 'PENDING') {
+    return { borderColor: 'rgba(37, 99, 235, 0.55)', textColor: '#1d4ed8' }
+  }
+  return { borderColor: 'rgba(100, 116, 139, 0.45)', textColor: '#475569' }
 }
 
 function pad2(value: number) {
@@ -133,6 +171,9 @@ function getSaleStatusLabel(sale: Pick<Sale, 'status' | 'payment_method' | 'is_c
 }
 
 export default function MySalesReport() {
+  const user = useAuthStore(s => s.user)
+  const isCashierRole = String(user?.role || '').toUpperCase() === 'CAJERO'
+
   const today = new Date()
   const todayString = formatInputDate(today)
   const currentMonth = `${today.getFullYear()}-${pad2(today.getMonth() + 1)}`
@@ -162,9 +203,18 @@ export default function MySalesReport() {
   const [selectedSale, setSelectedSale] = useState<SaleDetail | null>(null)
   const [detailLoading, setDetailLoading] = useState(false)
   const [isModalOpen, setIsModalOpen] = useState(false)
+  const [isMobileViewport, setIsMobileViewport] = useState(false)
   const iframeRef = useRef<HTMLIFrameElement>(null)
 
   const config = useConfigStore(s => s.config)
+
+  useEffect(() => {
+    const mediaQuery = window.matchMedia('(max-width: 768px)')
+    const syncViewport = () => setIsMobileViewport(mediaQuery.matches)
+    syncViewport()
+    mediaQuery.addEventListener('change', syncViewport)
+    return () => mediaQuery.removeEventListener('change', syncViewport)
+  }, [])
 
   useEffect(() => {
     loadSales()
@@ -173,7 +223,7 @@ export default function MySalesReport() {
   async function loadSales() {
     setLoading(true)
     try {
-      const res = await getMySalesReport({
+      const query = {
         limit: pagination.limit,
         offset: pagination.offset,
         search: appliedFilters.search,
@@ -181,10 +231,25 @@ export default function MySalesReport() {
         endDate: appliedFilters.endDate || undefined,
         paymentMethod: appliedFilters.paymentMethod !== 'ALL' ? appliedFilters.paymentMethod : undefined,
         statusFilter: appliedFilters.statusFilter,
-      })
+      }
+      const res = await getMySalesReport(query)
+      let byMethod = normalizeSalesByMethod(res.summary?.byMethod)
+      const netTotal = Number(res.summary?.netTotal || 0)
+      if (netTotal > 0.01 && sumMethodBuckets(byMethod) < 0.01) {
+        const full = await getMySalesReport({ ...query, limit: 5000, offset: 0 })
+        byMethod = aggregateSalesByMethod(full.data, appliedFilters.statusFilter)
+      }
       setSales(res.data)
       setPagination(prev => ({ ...prev, total: res.pagination.total }))
-      setSummary(res.summary ?? EMPTY_SUMMARY)
+      setSummary({
+        ...EMPTY_SUMMARY,
+        ...(res.summary ?? {}),
+        netTotal,
+        cancelledTotal: Number(res.summary?.cancelledTotal || 0),
+        cancelledCount: Number(res.summary?.cancelledCount || 0),
+        records: Number(res.summary?.records || 0),
+        byMethod,
+      })
     } catch (error) {
       console.error('Error loading my sales:', error)
       setSummary(EMPTY_SUMMARY)
@@ -271,6 +336,10 @@ export default function MySalesReport() {
   const currentPage = Math.floor(pagination.offset / pagination.limit) + 1
   const formatMoney = (value?: number) => formatCurrency(Number(value || 0), config?.currency)
 
+  if (isCashierRole) {
+    return <Navigate to="/my-collections" replace />
+  }
+
   return (
     <div className="page-shell">
       <iframe ref={iframeRef} style={{ position: 'absolute', width: 0, height: 0, border: 'none', visibility: 'hidden' }} />
@@ -326,9 +395,15 @@ export default function MySalesReport() {
         </form>
       </div>
 
+      <p style={{ margin: '0 0 12px', color: 'var(--muted)', fontSize: '0.88rem', fontWeight: 600 }}>
+        Los montos de cada recuadro se calculan con el mismo filtro que la tabla (fecha, método y estado).
+      </p>
+
       <div className="responsive-form-grid" style={{ marginBottom: 20 }}>
         <div style={{ background: 'var(--modal)', border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
-          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Total vendido</div>
+          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>
+            {appliedFilters.statusFilter === 'CANCELLED' ? 'Total cancelado (listado)' : 'Total vendido (listado)'}
+          </div>
           <div style={{ fontWeight: 700, fontSize: 22 }}>{formatMoney(summary.netTotal)}</div>
         </div>
         <div style={{ background: 'var(--modal)', border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
@@ -336,9 +411,41 @@ export default function MySalesReport() {
           <div style={{ fontWeight: 700, fontSize: 22 }}>{summary.records}</div>
         </div>
         <div style={{ background: 'var(--modal)', border: '1px solid var(--border)', borderRadius: 12, padding: 16 }}>
-          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Canceladas</div>
+          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Canceladas (cantidad)</div>
           <div style={{ fontWeight: 700, fontSize: 22, color: summary.cancelledCount ? '#ef4444' : 'inherit' }}>{summary.cancelledCount}</div>
         </div>
+        <div style={{ background: 'var(--modal)', border: '1px solid rgba(239, 68, 68, 0.35)', borderRadius: 12, padding: 16 }}>
+          <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>Montos cancelados</div>
+          <div style={{ fontWeight: 700, fontSize: 22, color: summary.cancelledTotal ? '#ef4444' : 'inherit' }}>{formatMoney(summary.cancelledTotal)}</div>
+        </div>
+      </div>
+
+      <div className="responsive-form-grid" style={{ marginBottom: 20 }}>
+        {(['CASH', 'DEPOSIT', 'CARD', 'CREDIT', ...(Number(summary.byMethod?.PENDING || 0) > 0 ? ['PENDING' as const] : [])]).map(method => {
+          const styles = getPaymentMethodStyles(method)
+          const label = method === 'CASH'
+            ? 'Efectivo'
+            : (method === 'DEPOSIT'
+              ? 'Depósito'
+              : (method === 'CARD'
+                ? 'Tarjeta'
+                : (method === 'PENDING' ? 'Por cobrar' : 'Crédito')))
+          return (
+            <div
+              key={method}
+              style={{
+                background: 'var(--modal)',
+                border: `1px solid ${styles.borderColor}`,
+                borderRadius: 12,
+                padding: 16,
+                boxShadow: `inset 4px 0 0 ${styles.borderColor}`,
+              }}
+            >
+              <div style={{ color: 'var(--muted)', fontSize: 13, marginBottom: 6 }}>{label}</div>
+              <div style={{ fontWeight: 700, fontSize: 22, color: styles.textColor }}>{formatMoney(summary.byMethod?.[method])}</div>
+            </div>
+          )
+        })}
       </div>
 
       <div className="table-scroll" style={{ background: 'var(--modal)', borderRadius: 12, border: '1px solid var(--border)' }}>
@@ -412,28 +519,84 @@ export default function MySalesReport() {
                   <div><strong style={{ display: 'block', fontSize: 13, color: 'var(--muted)', marginBottom: 2 }}>Responsable</strong>{selectedSale.seller_name || 'SIN USUARIO'}</div>
                 </div>
 
-                <div className="table-scroll" style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden', marginBottom: 24 }}>
-                  <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                    <thead style={{ background: 'var(--bg)' }}>
-                      <tr style={{ borderBottom: '1px solid var(--border)' }}>
-                        <th style={{ padding: '10px 16px', textAlign: 'left', fontSize: 13 }}>Producto</th>
-                        <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Cant.</th>
-                        <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Precio</th>
-                        <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Total</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {selectedSale.items.map(item => (
-                        <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
-                          <td style={{ padding: '10px 16px' }}>{item.product_name}</td>
-                          <td style={{ padding: '10px 16px', textAlign: 'right' }}>{item.quantity}</td>
-                          <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.unit_price))}</td>
-                          <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.total))}</td>
+                {isMobileViewport ? (
+                  <div style={{ display: 'grid', gap: 10, marginBottom: 24 }}>
+                    {selectedSale.items.map(item => {
+                      const itemDescription = resolveSaleItemDescription(item)
+                      return (
+                        <div
+                          key={item.id}
+                          style={{
+                            border: '1px solid var(--border)',
+                            borderRadius: 10,
+                            padding: 12,
+                            background: 'var(--bg)',
+                            display: 'grid',
+                            gap: 8,
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontWeight: 700 }}>{item.product_name}</div>
+                            <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 4 }}>
+                              <strong>Descripción:</strong> {itemDescription || '—'}
+                            </div>
+                            <SaleItemProductMeta item={item} showDescription={false} />
+                          </div>
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 8, fontSize: '0.9rem' }}>
+                            <div>
+                              <span style={{ color: 'var(--muted)' }}>Cant.</span>
+                              <br />
+                              {item.quantity}
+                            </div>
+                            <div>
+                              <span style={{ color: 'var(--muted)' }}>Precio</span>
+                              <br />
+                              {formatNumber(Number(item.unit_price))}
+                            </div>
+                            <div>
+                              <span style={{ color: 'var(--muted)' }}>Total</span>
+                              <br />
+                              {formatNumber(Number(item.total))}
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <div className="table-scroll" style={{ border: '1px solid var(--border)', borderRadius: 8, overflow: 'hidden', marginBottom: 24 }}>
+                    <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+                      <thead style={{ background: 'var(--bg)' }}>
+                        <tr style={{ borderBottom: '1px solid var(--border)' }}>
+                          <th style={{ padding: '10px 16px', textAlign: 'left', fontSize: 13 }}>Producto</th>
+                          <th style={{ padding: '10px 16px', textAlign: 'left', fontSize: 13 }}>Descripción</th>
+                          <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Cant.</th>
+                          <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Precio</th>
+                          <th style={{ padding: '10px 16px', textAlign: 'right', fontSize: 13 }}>Total</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody>
+                        {selectedSale.items.map(item => {
+                          const itemDescription = resolveSaleItemDescription(item)
+                          return (
+                            <tr key={item.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                              <td style={{ padding: '10px 16px', verticalAlign: 'top' }}>
+                                <div>{item.product_name}</div>
+                                <SaleItemProductMeta item={item} showDescription={false} />
+                              </td>
+                              <td style={{ padding: '10px 16px', fontSize: 13, color: 'var(--muted)', verticalAlign: 'top', maxWidth: 280 }}>
+                                {itemDescription || '—'}
+                              </td>
+                              <td style={{ padding: '10px 16px', textAlign: 'right' }}>{item.quantity}</td>
+                              <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.unit_price))}</td>
+                              <td style={{ padding: '10px 16px', textAlign: 'right' }}>{formatNumber(Number(item.total))}</td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             )}
           </div>

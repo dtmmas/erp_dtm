@@ -9,6 +9,7 @@ import { formatMoney as formatCurrency, formatNumber, formatPercent } from '../u
 import { formatCompanyName } from '../utils/text'
 import { getWarehouseHighlightStyle } from '../utils/warehouseHighlight'
 import { addLogoToPdf, buildPrintLogoHtml } from '../utils/printBranding'
+import { appendThermalTicketItems, buildSaleItemTicketDetailLines, estimateThermalTicketHeight } from '../utils/saleTicketItem'
 import MobileBarcodeScannerButton from '../components/MobileBarcodeScannerButton'
 import SignaturePad from '../components/SignaturePad'
 import { GUATEMALA_DEPARTMENTS, getGuatemalaMunicipalities } from '../data/gt_locations'
@@ -27,6 +28,7 @@ interface Product {
   brandId?: number
   sku?: string
   productCode?: string
+  description?: string
   productType?: 'GENERAL' | 'MEDICINAL' | 'IMEI' | 'SERIAL'
 }
 
@@ -286,7 +288,10 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false)
   const [isPhoneViewport, setIsPhoneViewport] = useState(false)
   const [isPhonePaymentPanelOpen, setIsPhonePaymentPanelOpen] = useState(false)
-  const [isPhoneHeldSalesOpen, setIsPhoneHeldSalesOpen] = useState(false)
+  const [isHeldSalesModalOpen, setIsHeldSalesModalOpen] = useState(false)
+  const [isSendIntentModalOpen, setIsSendIntentModalOpen] = useState(false)
+  const [isCreditPlanModalOpen, setIsCreditPlanModalOpen] = useState(false)
+  const [sendCreditFlowActive, setSendCreditFlowActive] = useState(false)
   const [isServerDraftsOpen, setIsServerDraftsOpen] = useState(false)
   const [serverDrafts, setServerDrafts] = useState<ServerDraftSale[]>([])
   const [serverDraftsLoading, setServerDraftsLoading] = useState(false)
@@ -327,7 +332,6 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     || hasPermission('cash:movements')
     || hasPermission('cash:close')
   // Print Settings
-  const [shouldPrintTicket, setShouldPrintTicket] = useState(true)
   const [lastSale, setLastSale] = useState<CompletedSale | null>(null)
   const [lastQuote, setLastQuote] = useState<GeneratedQuote | null>(null)
   const [heldSales, setHeldSales] = useState<HeldSale[]>([])
@@ -408,7 +412,6 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
       setIsPhoneViewport(isPhone)
       if (!isPhone) {
         setIsPhonePaymentPanelOpen(false)
-        setIsPhoneHeldSalesOpen(false)
       }
     }
 
@@ -974,7 +977,8 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
 
   const shouldCollapsePhonePayment = isPhoneViewport
   const showPhoneProductsOnly = shouldCollapsePhonePayment && !isPhonePaymentPanelOpen
-  const showPhoneCheckoutContext = !showPhoneProductsOnly
+  const showCartChrome = isPhoneViewport ? !showPhoneProductsOnly : true
+  const showDesktopCheckout = !isPhoneViewport && cart.length > 0
   const showExpandedPaymentPanel = !shouldCollapsePhonePayment || isPhonePaymentPanelOpen
   const showCartItemsPanel = !shouldCollapsePhonePayment || !isPhonePaymentPanelOpen
 
@@ -1003,6 +1007,12 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     setReferenceNumber('')
     setCreditDownPayment('0')
     setCreditInstallments(buildCreditInstallmentDrafts(0, 1))
+    setCreditPlanConfirmed(false)
+    setCreditContractPayload(null)
+    setCreditInlineAlert(null)
+    setSendCreditFlowActive(false)
+    setIsSendIntentModalOpen(false)
+    setIsCreditPlanModalOpen(false)
     setIsPhonePaymentPanelOpen(false)
     setCurrentServerDraftId(null)
   }
@@ -1064,94 +1074,6 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     return 'Base'
   }
 
-  const renderHeldSalesSection = (compact = false) => (
-    <div
-      className={compact ? 'pos-held-sales-block pos-held-sales-block-compact' : 'pos-held-sales-block'}
-      style={{ padding: compact ? '0 16px 12px' : '10px 16px', borderBottom: compact ? 'none' : '1px solid var(--border)', backgroundColor: 'var(--bg)' }}
-    >
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: heldSales.length ? 10 : 0 }}>
-        <div style={{ fontWeight: 700, color: 'var(--text)' }}>{heldOrderLabel}</div>
-        <div style={{ fontSize: '0.85rem', color: 'var(--muted)' }}>{heldSales.length}</div>
-      </div>
-      {heldSales.length === 0 ? (
-        <div style={{ fontSize: '0.85rem', color: 'var(--muted)' }}>
-          {emptyHeldOrderLabel}
-        </div>
-      ) : (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: compact ? 220 : 170, overflowY: 'auto' }}>
-          {heldSales.map(sale => (
-            <div key={sale.id} style={{ border: '1px solid var(--border)', borderRadius: 8, padding: 10, background: 'var(--modal)' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'flex-start' }}>
-                <div>
-                  <div style={{ fontWeight: 700, color: 'var(--text)' }}>{sale.name}</div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
-                    {sale.customerName || 'Cliente general'} | {sale.cart.length} item(s)
-                  </div>
-                  <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
-                    {formatDateTime(new Date(sale.savedAt))}
-                  </div>
-                </div>
-                <div style={{ fontWeight: 700, color: 'var(--accent)' }}>
-                  {formatMoney(sale.total)}
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                <button
-                  type="button"
-                  onClick={() => resumeHeldSale(sale.id)}
-                  style={{
-                    flex: 1,
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    border: '1px solid var(--border)',
-                    background: 'var(--surface)',
-                    color: 'var(--text)',
-                    cursor: 'pointer',
-                    fontWeight: 600
-                  }}
-                >
-                  Retomar
-                </button>
-                <button
-                  type="button"
-                  onClick={() => deleteHeldSale(sale.id)}
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: 6,
-                    border: '1px solid rgba(239, 68, 68, 0.35)',
-                    background: 'transparent',
-                    color: '#ef4444',
-                    cursor: 'pointer',
-                    fontWeight: 600
-                  }}
-                >
-                  Eliminar
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-
-  const renderPhoneHeldSalesAccordion = () => (
-    <div className="pos-phone-held-sales-accordion">
-      <button
-        type="button"
-        className="pos-phone-held-sales-toggle"
-        onClick={() => setIsPhoneHeldSalesOpen(prev => !prev)}
-      >
-        <span>{heldOrderLabel}</span>
-        <span className="pos-phone-held-sales-toggle-meta">
-          {heldSales.length}
-          <span className={`pos-phone-held-sales-chevron${isPhoneHeldSalesOpen ? ' open' : ''}`}>▾</span>
-        </span>
-      </button>
-      {isPhoneHeldSalesOpen && renderHeldSalesSection(true)}
-    </div>
-  )
-
   const buildPrintableTicketHtml = (
     saleId: number,
     date: string,
@@ -1176,11 +1098,18 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     const itemsHtml = items
       .map(item => {
         const lineTotal = item.price * item.quantity
+        const detailLines = buildSaleItemTicketDetailLines(item)
+        const detailsHtml = detailLines
+          .map(line => `<div class="item-meta">${escapeHtml(line)}</div>`)
+          .join('')
         return `
-          <div class="row item">
-            <div class="name">${escapeHtml(item.name)}</div>
-            <div class="qty">${escapeHtml(formatNumber(item.quantity, 0))} x ${escapeHtml(formatNumber(item.price))}</div>
-            <div class="line-total">${escapeHtml(formatNumber(lineTotal))}</div>
+          <div class="item-block">
+            <div class="row item">
+              <div class="name">${escapeHtml(item.name)}</div>
+              <div class="qty">${escapeHtml(formatNumber(item.quantity, 0))} x ${escapeHtml(formatNumber(item.price))}</div>
+              <div class="line-total">${escapeHtml(formatNumber(lineTotal))}</div>
+            </div>
+            ${detailsHtml}
           </div>
         `
       })
@@ -1204,7 +1133,9 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
       .muted { margin-top: 2mm; }
       .divider { border-top: 1px dashed #000; margin: 3mm 0; }
       .row { display: flex; gap: 2mm; align-items: flex-start; }
-      .item { margin-bottom: 2mm; }
+      .item-block { margin-bottom: 2.5mm; }
+      .item { margin-bottom: 0.5mm; }
+      .item-meta { font-size: 9px; line-height: 1.25; padding-left: 1mm; color: #222; word-break: break-word; }
       .name { flex: 1; word-break: break-word; }
       .qty, .line-total { white-space: nowrap; }
       .line-total { margin-left: auto; }
@@ -1539,6 +1470,7 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     setCreditInstallments(normalizeStoredCreditInstallments(heldSale.creditInstallments).length
       ? normalizeStoredCreditInstallments(heldSale.creditInstallments)
       : buildCreditInstallmentDrafts(heldSale.total, 1))
+    setIsHeldSalesModalOpen(false)
     alert(`${isQuoteMode ? 'Cotización' : 'Venta'} retomada: ${heldSale.name}`)
   }
 
@@ -1556,16 +1488,12 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
       }
     }
 
-    // Calcular altura dinámica
-    const headerHeight = 58
-    const itemHeight = 5
-    const footerHeight = 40
-    const totalHeight = headerHeight + (items.length * itemHeight) + footerHeight
+    const totalHeight = estimateThermalTicketHeight(items, customer ? 98 : 93)
 
     const doc = new jsPDF({
       orientation: 'portrait',
       unit: 'mm',
-      format: [80, Math.max(200, totalHeight)]
+      format: [80, totalHeight]
     })
 
     const logoHeight = await addLogoToPdf(doc, config?.logoUrl, { x: 28, y: 4, maxWidth: 24, maxHeight: 18 })
@@ -1584,14 +1512,13 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     const dividerY = headerTextY + (customer ? 25 : 20)
     doc.line(5, dividerY, 75, dividerY)
 
-    let y = dividerY + 5
-    items.forEach(item => {
-      const lineTotal = item.price * item.quantity
-      doc.text(`${item.name.substring(0, 20)}`, 5, y)
-      doc.text(`${formatNumber(item.quantity, 0)} x ${formatNumber(item.price)}`, 50, y, { align: 'right' })
-      doc.text(formatNumber(lineTotal), 75, y, { align: 'right' })
-      y += 5
-    })
+    let y = appendThermalTicketItems(
+      doc,
+      dividerY + 5,
+      items,
+      value => formatNumber(value, 0),
+      value => formatNumber(value)
+    )
 
     doc.line(5, y, 75, y)
     y += 5
@@ -1620,12 +1547,7 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     const blob = doc.output('blob')
     const blobUrl = URL.createObjectURL(blob)
 
-    if (shouldPrintTicket) {
-      printTicketHtml(blobUrl, saleId, date, items, totalAmount, paymentDetails, customer, printWindow)
-      return
-    }
-
-    downloadTicketPdf(blobUrl, saleId)
+    printTicketHtml(blobUrl, saleId, date, items, totalAmount, paymentDetails, customer, printWindow)
   }
 
   const openCreditContractModal = () => {
@@ -1679,198 +1601,40 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     })
     setCreditInlineAlert({ kind: 'ok', text: 'Contrato firmado listo.' })
     setCreditContractModalOpen(false)
-  }
-
-  const handleCheckout = async () => {
-    if (cart.length === 0) return
-    if (!canOperateCash) {
-      alert('Tu usuario no tiene permisos para cobrar. Debes enviar la venta a caja.')
-      return
-    }
-
-    if (isCashOpen === false) {
-      alert('Caja cerrada. Debes abrir caja antes de vender.')
-      navigate('/cash-register')
-      return
-    }
-
-    // Validaciones de pago
-    if (paymentMethod === 'CASH') {
-       const received = parseFloat(receivedAmount) || 0
-       if (received < total) {
-         alert(`El monto recibido (${formatNumber(received)}) es menor al total (${formatNumber(total)})`)
-         return
-       }
-    } else if (paymentMethod === 'CARD' || paymentMethod === 'DEPOSIT') {
-       if (!referenceNumber.trim()) {
-         alert('Por favor ingrese el número de referencia')
-         return
-       }
-    } else if (paymentMethod === 'CREDIT') {
-       if (!selectedCustomer) {
-         alert('Debes seleccionar un cliente para registrar la venta a crédito')
-         return
-       }
-    }
-
-    let printWindow: Window | null = null
-    if (shouldPrintTicket) {
-      try {
-        printWindow = window.open('', `dtmpos-print-${Date.now()}`, 'width=420,height=640,left=120,top=120')
-      } catch (error) {
-      }
-    }
-
-    setLoading(true)
-    try {
-      if (isCashOpen === null) {
-        try {
-          const status = await getCashStatus()
-          setIsCashOpen(status.isOpen)
-          if (!status.isOpen) {
-            alert('Caja cerrada. Debes abrir caja antes de vender.')
-            navigate('/cash-register')
-            return
-          }
-        } catch {}
-      }
-
-      const isCreditSale = paymentMethod === 'CREDIT'
-      const received = parseFloat(receivedAmount) || 0
-      const change = received - total
-      if (isCreditSale && !creditContractPayload) {
-        setCreditInlineAlert({ kind: 'error', text: 'Completa el contrato y la firma antes de continuar.' })
-        openCreditContractModal()
-        return
-      }
-      if (isCreditSale && !creditPlanConfirmed) {
-        setCreditInlineAlert({ kind: 'error', text: 'Confirma el enganche y las cuotas antes de continuar.' })
-        return
-      }
-      if (isCreditSale && creditDownPaymentAmount >= total - 0.01) {
-        setCreditInlineAlert({ kind: 'error', text: 'El enganche debe ser menor al total de la venta.' })
-        return
-      }
-      const creditPlan = isCreditSale ? validateCreditInstallments(creditInstallments, creditBaseTotal) : null
-
-      if (creditPlan && !creditPlan.valid) {
-        setCreditInlineAlert({ kind: 'error', text: creditPlan.error })
-        return
-      }
-
-      const res = await api.post('/sales', {
-        customerId: selectedCustomer,
-        items: cart.map(item => ({
-          productId: item.id,
-          quantity: item.quantity,
-          price: item.price,
-          priceSource: item.priceSource || 'BASE',
-          batchNo: item.batchNo,
-          expiryDate: item.expiryDate,
-          imei: item.imei,
-          serial: item.serial
-        })),
-        total,
-        isCredit: isCreditSale,
-        paymentMethod,
-        receivedAmount: paymentMethod === 'CASH' ? received : 0,
-        changeAmount: paymentMethod === 'CASH' ? change : 0,
-        referenceNumber: (paymentMethod === 'CARD' || paymentMethod === 'DEPOSIT') ? referenceNumber : null,
-        downPaymentAmount: isCreditSale ? creditDownPaymentAmount : undefined,
-        creditInstallments: creditPlan?.valid ? creditPlan.installments : undefined,
-        creditContract: isCreditSale ? creditContractPayload : undefined,
-      })
-
-      if (res.data.success) {
-        const saleData: CompletedSale = {
-          saleId: res.data.saleId,
-          date: formatDateTime(new Date()),
-          items: [...cart],
-          total: total,
-          paymentDetails: {
-             paymentMethod,
-             receivedAmount: paymentMethod === 'CASH' ? received : 0,
-             changeAmount: paymentMethod === 'CASH' ? change : 0,
-             referenceNumber: (paymentMethod === 'CARD' || paymentMethod === 'DEPOSIT') ? referenceNumber : null,
-             creditInstallments: creditPlan?.valid ? creditPlan.installments : undefined,
-          },
-          customer: selectedCustomer ? customers.find(c => c.id === selectedCustomer) : undefined
-        }
-
-        setLastSale(saleData)
-        if (shouldPrintTicket) {
-          await generateTicket(
-            saleData.saleId,
-            saleData.date,
-            saleData.items,
-            saleData.total,
-            saleData.paymentDetails,
-            saleData.customer,
-            printWindow
-          )
-        }
-        resetCurrentSale()
-        void loadData()
-        return
-      }
-    } catch (err) {
-      console.error(err)
-      const msg = (err as any)?.response?.data?.error
-      if (msg) {
-        alert(msg)
-        if (String(msg).toLowerCase().includes('caja cerrada')) {
-          setIsCashOpen(false)
-          navigate('/cash-register')
-        }
-      } else {
-        alert('Error al procesar la venta')
-      }
-      if (printWindow && !printWindow.closed) {
-        try {
-          printWindow.close()
-        } catch {}
-      }
-    } finally {
-      setLoading(false)
+    if (sendCreditFlowActive) {
+      setIsCreditPlanModalOpen(true)
     }
   }
 
-  const handleSendToCashRegister = async () => {
-    if (cart.length === 0) return
-
+  const executeSendToCashRegister = async (asCredit: boolean) => {
     const selectedCustomerRow = selectedCustomer ? customers.find(c => c.id === selectedCustomer) : undefined
     if (!selectedCustomerRow || !String(selectedCustomerRow.name || '').trim()) {
       alert('Debes seleccionar un cliente real (con nombre) para enviar la venta a caja')
-      return
+      return false
+    }
+
+    if (asCredit) {
+      if (!creditContractPayload) {
+        setCreditInlineAlert({ kind: 'error', text: 'Completa y guarda el contrato de crédito.' })
+        openCreditContractModal()
+        return false
+      }
+      if (creditDownPaymentAmount >= total - 0.01) {
+        setCreditInlineAlert({ kind: 'error', text: 'El enganche debe ser menor al total de la venta.' })
+        setIsCreditPlanModalOpen(true)
+        return false
+      }
+      const creditPlan = validateCreditInstallments(creditInstallments, creditBaseTotal)
+      if (!creditPlan.valid) {
+        setCreditInlineAlert({ kind: 'error', text: creditPlan.error })
+        setIsCreditPlanModalOpen(true)
+        return false
+      }
     }
 
     setLoading(true)
     try {
-      const isCreditSale = paymentMethod === 'CREDIT'
-      let creditPlan: ReturnType<typeof validateCreditInstallments> | null = null
-
-      if (isCreditSale) {
-        if (!creditContractPayload) {
-          setCreditInlineAlert({ kind: 'error', text: 'Completa el contrato y la firma antes de enviar a caja.' })
-          openCreditContractModal()
-          return
-        }
-        if (!creditPlanConfirmed) {
-          setCreditInlineAlert({ kind: 'error', text: 'Confirma el enganche y las cuotas antes de enviar a caja.' })
-          return
-        }
-        if (creditDownPaymentAmount >= total - 0.01) {
-          setCreditInlineAlert({ kind: 'error', text: 'El enganche debe ser menor al total de la venta.' })
-          return
-        }
-        creditPlan = validateCreditInstallments(creditInstallments, creditBaseTotal)
-        if (!creditPlan.valid) {
-          setCreditInlineAlert({ kind: 'error', text: creditPlan.error })
-          return
-        }
-      }
-
-      const res = await api.post('/sales', {
+      const body: Record<string, unknown> = {
         customerId: selectedCustomer,
         items: cart.map(item => ({
           productId: item.id,
@@ -1884,13 +1648,17 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
         })),
         total,
         sendToCashier: true,
-        paymentMethod,
-        isCredit: isCreditSale,
-        referenceNumber: (paymentMethod === 'CARD' || paymentMethod === 'DEPOSIT') ? referenceNumber : null,
-        downPaymentAmount: isCreditSale ? creditDownPaymentAmount : undefined,
-        creditInstallments: creditPlan?.valid ? creditPlan.installments : undefined,
-        creditContract: isCreditSale ? creditContractPayload : undefined,
-      })
+      }
+
+      if (asCredit) {
+        const creditPlan = validateCreditInstallments(creditInstallments, creditBaseTotal)
+        body.paymentMethod = 'CREDIT'
+        body.downPaymentAmount = creditDownPaymentAmount
+        body.creditInstallments = creditPlan.installments
+        body.creditContract = creditContractPayload
+      }
+
+      const res = await api.post('/sales', body)
 
       if (res.data.success) {
         const saleData: CompletedSale = {
@@ -1905,19 +1673,14 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
         }
 
         setLastSale(saleData)
-        if (shouldPrintTicket) {
-          await generateTicket(
-            saleData.saleId,
-            saleData.date,
-            saleData.items,
-            saleData.total,
-            saleData.paymentDetails,
-            saleData.customer
-          )
-        }
         resetCurrentSale()
         void loadData()
-        alert(`Venta #${saleData.saleId} enviada a caja para cobro.`)
+        alert(
+          asCredit
+            ? `Venta a crédito #${saleData.saleId} enviada a caja (contrato y cuotas incluidos).`
+            : `Venta #${saleData.saleId} enviada a caja para cobro.`
+        )
+        return true
       }
     } catch (err) {
       console.error(err)
@@ -1925,6 +1688,107 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     } finally {
       setLoading(false)
     }
+    return false
+  }
+
+  const handleSendToCashRegister = () => {
+    if (cart.length === 0) return
+
+    const selectedCustomerRow = selectedCustomer ? customers.find(c => c.id === selectedCustomer) : undefined
+    if (!selectedCustomerRow || !String(selectedCustomerRow.name || '').trim()) {
+      alert('Debes seleccionar un cliente real (con nombre) para enviar la venta a caja')
+      return
+    }
+
+    setIsSendIntentModalOpen(true)
+  }
+
+  const handleSendAsStandard = async () => {
+    setIsSendIntentModalOpen(false)
+    setSendCreditFlowActive(false)
+    setPaymentMethod('CASH')
+    await executeSendToCashRegister(false)
+  }
+
+  const handleSendAsCredit = () => {
+    setIsSendIntentModalOpen(false)
+    setSendCreditFlowActive(true)
+    setPaymentMethod('CREDIT')
+    setCreditPlanConfirmed(false)
+    setCreditInlineAlert(null)
+    setCreditInstallments(prev => buildCreditInstallmentDrafts(
+      Math.round(Math.max(0, total - creditDownPaymentAmount) * 100) / 100,
+      Math.max(1, prev.length || 1),
+      prev[0]?.dueDate
+    ))
+
+    if (creditContractPayload) {
+      setIsCreditPlanModalOpen(true)
+      return
+    }
+
+    openCreditContractModal()
+  }
+
+  const handleConfirmCreditPlanAndSend = async () => {
+    if (creditDownPaymentAmount >= total - 0.01) {
+      setCreditInlineAlert({ kind: 'error', text: 'El enganche debe ser menor al total de la venta.' })
+      return
+    }
+    const creditPlan = validateCreditInstallments(creditInstallments, creditBaseTotal)
+    if (!creditPlan.valid) {
+      setCreditInlineAlert({ kind: 'error', text: creditPlan.error })
+      return
+    }
+    setCreditPlanConfirmed(true)
+    const ok = await executeSendToCashRegister(true)
+    if (ok) {
+      setIsCreditPlanModalOpen(false)
+    }
+  }
+
+  const hasSendCreditProgress = () => {
+    if (!sendCreditFlowActive) return false
+    if (creditContractPayload || creditContractSignatureFile) return true
+    if (Number(creditDownPayment || 0) > 0) return true
+    const c = creditContractCustomer
+    return Boolean(
+      c.phone.trim()
+      || c.dpi.trim()
+      || c.address.trim()
+      || c.age.trim()
+      || c.civilStatus.trim()
+      || c.occupation.trim()
+      || c.municipality.trim()
+      || c.department.trim()
+    )
+  }
+
+  const cancelSendCreditFlow = (force = false) => {
+    if (!force && hasSendCreditProgress()) {
+      const ok = window.confirm('¿Cancelar el envío a crédito? El carrito se mantiene pero perderás contrato, enganche y cuotas no enviados.')
+      if (!ok) return
+    }
+    setSendCreditFlowActive(false)
+    setIsSendIntentModalOpen(false)
+    setIsCreditPlanModalOpen(false)
+    setCreditContractModalOpen(false)
+    setCreditContractSignatureFile(null)
+    setCreditInlineAlert(null)
+    setPaymentMethod('CASH')
+  }
+
+  const closeCreditContractModal = () => {
+    const hasDraft = creditContractSignatureFile
+      || creditContractCustomer.phone.trim()
+      || creditContractCustomer.dpi.trim()
+      || creditContractCustomer.address.trim()
+    if (hasDraft && !creditContractPayload) {
+      const ok = window.confirm('¿Cerrar el contrato? Los datos escritos se conservan al volver a abrirlo desde el plan de cuotas.')
+      if (!ok) return
+    }
+    setCreditContractModalOpen(false)
+    setCreditContractSignatureFile(null)
   }
 
   const loadServerDrafts = async () => {
@@ -2216,27 +2080,30 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
         <div className="pos-filters">
           <div style={{ flexBasis: '100%', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <div style={{ fontSize: '1.15rem', fontWeight: 700, color: 'var(--text)' }}>
+              <div className={`pos-screen-title${isQuoteMode ? ' pos-screen-title--quote' : ' pos-screen-title--sale'}`}>
                 {isQuoteMode ? 'Cotizador' : 'Ventas / POS'}
               </div>
               <div style={{ fontSize: '0.9rem', color: 'var(--muted)' }}>
                 {isQuoteMode ? 'Prepara cotizaciones sin afectar caja ni inventario.' : 'Registra la venta, envíala a caja o cóbrala al instante si operas una caja abierta.'}
               </div>
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <div style={{ padding: '8px 12px', borderRadius: 999, border: '1px solid var(--border)', background: 'var(--modal)', color: 'var(--text)', fontWeight: 700 }}>
+            <div className="pos-header-ctrls">
+              <span className={`pos-mode-chip${isQuoteMode ? ' pos-mode-chip--quote' : ' pos-mode-chip--sale'}`}>
                 {modeChipLabel}
-              </div>
+              </span>
               <button
                 type="button"
-                className="btn-danger"
+                className={`pos-close-btn${isQuoteMode ? ' pos-close-btn--quote' : ''}`}
                 onClick={() => {
                   window.close()
                   setTimeout(() => navigate('/'), 200)
                 }}
-                style={{ padding: '8px 12px' }}
               >
-                {backButtonLabel}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+                <span>{backButtonLabel}</span>
               </button>
             </div>
           </div>
@@ -2544,128 +2411,95 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
 
       {/* Right: Cart */}
       <div className={`pos-cart ${isMobileCartOpen ? 'open' : ''}`}>
-        {isPhoneViewport && renderPhoneHeldSalesAccordion()}
-        {showPhoneCheckoutContext && (
+        {showCartChrome && (
           <>
-            <div style={{ padding: 16, borderBottom: '1px solid var(--border)', display: 'flex', flexDirection: 'column', gap: 12 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                  <span style={{ fontWeight: 600, fontSize: '1.2rem', color: 'var(--text)' }}>{currentOrderLabel}</span>
-                  {currentServerDraftId && (
-                    <span style={{ fontSize: 12, fontWeight: 800, color: '#2563eb', background: 'rgba(37, 99, 235, 0.12)', border: '1px solid rgba(37, 99, 235, 0.24)', padding: '6px 10px', borderRadius: 999 }}>
-                      Borrador #{currentServerDraftId}
+            <div className="pos-cart-toolbar">
+              <div className="pos-cart-toolbar-head">
+                <span className="pos-cart-toolbar-title">{currentOrderLabel}</span>
+                {currentServerDraftId && (
+                  <span className="pos-cart-toolbar-draft">#{currentServerDraftId}</span>
+                )}
+                <button
+                  type="button"
+                  className="pos-mobile-cart-close"
+                  onClick={() => setIsMobileCartOpen(false)}
+                >
+                  Cerrar
+                </button>
+              </div>
+              <div className="pos-cart-toolbar-actions">
+                <button
+                  type="button"
+                  className="pos-cart-tool-btn pos-cart-tool-btn--hold"
+                  onClick={() => holdCurrentSale()}
+                  disabled={cart.length === 0}
+                >
+                  En espera
+                </button>
+                <button
+                  type="button"
+                  className="pos-cart-tool-btn pos-cart-tool-btn--draft"
+                  onClick={handleSaveServerDraft}
+                  disabled={cart.length === 0 || loading}
+                >
+                  Borrador
+                </button>
+                <button
+                  type="button"
+                  className={`pos-cart-tool-btn pos-cart-tool-btn--list${heldSales.length > 0 ? ' has-items' : ''}`}
+                  onClick={() => setIsHeldSalesModalOpen(true)}
+                >
+                  Esperas
+                  {heldSales.length > 0 ? (
+                    <span className="pos-cart-tool-btn__badge" aria-label={`${heldSales.length} en espera`}>
+                      {heldSales.length}
                     </span>
-                  )}
-                  <button
-                    onClick={() => holdCurrentSale()}
-                    disabled={cart.length === 0}
-                    style={{
-                      color: cart.length === 0 ? 'var(--muted)' : '#f59e0b',
-                      background: cart.length === 0 ? 'var(--surface)' : 'rgba(245, 158, 11, 0.12)',
-                      border: cart.length === 0 ? '1px solid rgba(148, 163, 184, 0.25)' : '1px solid rgba(245, 158, 11, 0.22)',
-                      cursor: cart.length === 0 ? 'not-allowed' : 'pointer',
-                      fontWeight: 800,
-                      borderRadius: 10,
-                      padding: '6px 10px'
-                    }}
-                  >
-                    En espera
-                  </button>
-                  <button
-                    onClick={handleSaveServerDraft}
-                    disabled={cart.length === 0 || loading}
-                    style={{
-                      color: cart.length === 0 || loading ? 'var(--muted)' : '#2563eb',
-                      background: cart.length === 0 || loading ? 'var(--surface)' : 'rgba(37, 99, 235, 0.12)',
-                      border: cart.length === 0 || loading ? '1px solid rgba(148, 163, 184, 0.25)' : '1px solid rgba(37, 99, 235, 0.2)',
-                      cursor: cart.length === 0 || loading ? 'not-allowed' : 'pointer',
-                      fontWeight: 800,
-                      borderRadius: 10,
-                      padding: '6px 10px'
-                    }}
-                  >
-                    Borrador
-                  </button>
-                  <button
-                    onClick={() => setIsServerDraftsOpen(true)}
-                    style={{
-                      color: 'var(--text)',
-                      background: 'var(--surface)',
-                      border: '1px solid rgba(148, 163, 184, 0.25)',
-                      cursor: 'pointer',
-                      fontWeight: 800,
-                      borderRadius: 10,
-                      padding: '6px 10px'
-                    }}
-                  >
-                    Borradores
-                  </button>
-                  <button
-                    onClick={resetCurrentSale}
-                    style={{
-                      color: '#ef4444',
-                      background: 'rgba(239, 68, 68, 0.1)',
-                      border: '1px solid rgba(239, 68, 68, 0.2)',
-                      cursor: 'pointer',
-                      fontWeight: 800,
-                      borderRadius: 10,
-                      padding: '6px 10px'
-                    }}
-                  >
-                    Vaciar
-                  </button>
-                  <button
-                    type="button"
-                    className="pos-mobile-cart-close"
-                    onClick={() => setIsMobileCartOpen(false)}
-                  >
-                    Cerrar
-                  </button>
-                </div>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className="pos-cart-tool-btn"
+                  onClick={() => setIsServerDraftsOpen(true)}
+                >
+                  Borradores
+                </button>
+                <button
+                  type="button"
+                  className="pos-cart-tool-btn pos-cart-tool-btn--danger"
+                  onClick={resetCurrentSale}
+                >
+                  Vaciar
+                </button>
               </div>
             </div>
-
-            {/* Customer Selection */}
-            <div style={{ padding: '8px 16px', borderBottom: '1px solid var(--border)', backgroundColor: 'var(--bg)', display: 'flex', gap: 8 }}>
+            <div className="pos-cart-customer">
               <select
-                style={{
-                  flex: 1,
-                  padding: 8,
-                  borderRadius: 6,
-                  border: '1px solid var(--border)',
-                  background: 'var(--modal)',
-                  color: 'var(--text)'
-                }}
+                className="pos-cart-customer-select"
                 value={selectedCustomer || ''}
                 onChange={e => setSelectedCustomer(e.target.value ? Number(e.target.value) : null)}
               >
-                <option value="">Seleccionar Cliente (General)</option>
+                <option value="">Cliente (obligatorio para enviar a caja)</option>
                 {customers.map(c => (
                   <option key={c.id} value={c.id}>{c.name}</option>
                 ))}
               </select>
               <button
+                type="button"
                 onClick={() => setIsCustomerModalOpen(true)}
                 className="icon-btn primary"
-                style={{
-                  width: 38,
-                  height: 38,
-                  borderRadius: 6
-                }}
-                title="Agregar Cliente"
+                title="Agregar cliente"
               >
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <line x1="12" y1="5" x2="12" y2="19"></line>
-                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
                 </svg>
               </button>
             </div>
-
           </>
         )}
 
         {showCartItemsPanel && (
-          <div className="pos-cart-items" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 16 }}>
+          <div className="pos-cart-items" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
             {cart.length === 0 ? (
               <>
                 {showPhoneProductsOnly && (
@@ -2700,43 +2534,73 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
                 <div className="pos-cart-list">
                   {cart.map(item => (
                     <div key={`${item.id}-${item.batchNo || ''}-${item.imei || ''}-${item.serial || ''}`} className="pos-cart-item-card">
-                    <div className="pos-cart-item-head">
-                      <div className="pos-cart-item-title-wrap">
-                        <div className="pos-cart-item-name">{item.name}</div>
-                        <div className="pos-cart-item-line">
-                          <span>{config?.currency}</span>
-                          {(item.price2 || item.price3) && canChangePosPrice ? (
-                              <select
-                                  value={item.priceSource === 'MANUAL' ? (item.originalPrice ?? item.price) : item.price}
-                                  onChange={(e) => {
-                                    const nextPrice = Number(e.target.value)
-                                    let nextSource: CartItem['priceSource'] = 'BASE'
-                                    if (item.price2 && Math.abs(nextPrice - Number(item.price2)) <= 0.0001) nextSource = 'PRICE2'
-                                    else if (item.price3 && Math.abs(nextPrice - Number(item.price3)) <= 0.0001) nextSource = 'PRICE3'
-                                    updatePrice(item.id, nextPrice, item.batchNo, item.imei, item.serial, nextSource)
-                                  }}
-                                  style={{
-                                      background: 'var(--bg)',
-                                      border: '1px solid var(--border)',
-                                      borderRadius: 8,
-                                      color: 'var(--text)',
-                                      fontSize: '0.85rem',
-                                      padding: '3px 8px',
-                                      cursor: 'pointer',
-                                      maxWidth: 110
-                                  }}
-                              >
-                                  <option value={item.originalPrice ?? item.price}>{formatNumber(Number(item.originalPrice ?? item.price))}</option>
-                                  {item.price2 && <option value={item.price2}>{formatNumber(Number(item.price2))} (P2)</option>}
-                                  {item.price3 && <option value={item.price3}>{formatNumber(Number(item.price3))} (P3)</option>}
-                              </select>
-                          ) : (
-                              <span>{formatNumber(item.price)}</span>
-                          )}
-                          <span>x {item.quantity}</span>
-                        </div>
+                    <div className="pos-cart-item-info">
+                      <div className="pos-cart-item-name">{item.name}</div>
+                      <div className="pos-cart-item-line">
+                        <span>{config?.currency}</span>
+                        {(item.price2 || item.price3) && canChangePosPrice ? (
+                            <select
+                                className="pos-cart-item-price-select"
+                                value={item.priceSource === 'MANUAL' ? (item.originalPrice ?? item.price) : item.price}
+                                onChange={(e) => {
+                                  const nextPrice = Number(e.target.value)
+                                  let nextSource: CartItem['priceSource'] = 'BASE'
+                                  if (item.price2 && Math.abs(nextPrice - Number(item.price2)) <= 0.0001) nextSource = 'PRICE2'
+                                  else if (item.price3 && Math.abs(nextPrice - Number(item.price3)) <= 0.0001) nextSource = 'PRICE3'
+                                  updatePrice(item.id, nextPrice, item.batchNo, item.imei, item.serial, nextSource)
+                                }}
+                            >
+                                <option value={item.originalPrice ?? item.price}>{formatNumber(Number(item.originalPrice ?? item.price))}</option>
+                                {item.price2 && <option value={item.price2}>{formatNumber(Number(item.price2))} (P2)</option>}
+                                {item.price3 && <option value={item.price3}>{formatNumber(Number(item.price3))} (P3)</option>}
+                            </select>
+                        ) : (
+                            <span>{formatNumber(item.price)}</span>
+                        )}
+                        <span className="pos-cart-item-unit-label">c/u</span>
                       </div>
+                    </div>
+
+                    <div className="pos-cart-item-rail">
                       <div className="pos-cart-item-total">{formatMoney(item.price * item.quantity)}</div>
+                      <div className="pos-cart-item-actions">
+                        {item.imei || item.serial ? (
+                          <span className="pos-qty-fixed">1 ud</span>
+                        ) : (
+                          <div className="pos-qty-stepper" role="group" aria-label={`Cantidad de ${item.name}`}>
+                            <button
+                              type="button"
+                              className="pos-qty-stepper__btn"
+                              onClick={() => updateQuantity(item.id, -1, item.batchNo, item.imei, item.serial)}
+                              disabled={item.quantity <= 1}
+                              aria-label="Disminuir cantidad"
+                            >
+                              −
+                            </button>
+                            <span className="pos-qty-stepper__value" aria-live="polite">{item.quantity}</span>
+                            <button
+                              type="button"
+                              className="pos-qty-stepper__btn"
+                              onClick={() => updateQuantity(item.id, 1, item.batchNo, item.imei, item.serial)}
+                              disabled={!isQuoteMode && item.quantity >= (item.maxQuantity || item.stock)}
+                              aria-label="Aumentar cantidad"
+                            >
+                              +
+                            </button>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          className="pos-cart-remove-icon"
+                          onClick={() => removeFromCart(item.id, item.batchNo, item.imei, item.serial)}
+                          aria-label={`Quitar ${item.name}`}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
+                          </svg>
+                        </button>
+                      </div>
                     </div>
 
                     {canUseManualPosPrice && (
@@ -2791,80 +2655,6 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
                       </div>
                     )}
 
-                    <div className="pos-cart-item-actions">
-                      <div className="pos-cart-qty-group">
-                        <button
-                          onClick={() => updateQuantity(item.id, -1, item.batchNo, item.imei, item.serial)}
-                          style={{
-                            width: 32,
-                            height: 32,
-                            borderRadius: '50%',
-                            border: '1px solid var(--border)',
-                            background: 'var(--surface)',
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            color: 'var(--text)'
-                          }}
-                        >
-                          <svg width="12" height="2" viewBox="0 0 12 2" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M0 1H12" stroke="currentColor" strokeWidth="2"/>
-                          </svg>
-                        </button>
-                        <input
-                          type="number"
-                          min="1"
-                          max={isQuoteMode ? undefined : (item.maxQuantity || item.stock)}
-                          value={item.quantity}
-                          onChange={(e) => handleQuantityChange(item.id, e.target.value, item.batchNo, item.imei, item.serial)}
-                          className="pos-cart-qty-input"
-                          style={{
-                            width: 56,
-                            height: 32,
-                            textAlign: 'center',
-                            border: 'none',
-                            background: 'transparent',
-                            fontWeight: 'bold',
-                            fontSize: '1rem',
-                            padding: 0,
-                            margin: 0,
-                            color: 'var(--text)'
-                          }}
-                        />
-                        <button
-                          onClick={() => updateQuantity(item.id, 1, item.batchNo, item.imei, item.serial)}
-                          style={{
-                            width: 32,
-                            height: 32,
-                            borderRadius: '50%',
-                            border: '1px solid var(--border)',
-                            background: 'var(--surface)',
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            color: 'var(--text)'
-                          }}
-                        >
-                          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M6 0V12M0 6H12" stroke="currentColor" strokeWidth="2"/>
-                          </svg>
-                        </button>
-                      </div>
-                      <button
-                        onClick={() => removeFromCart(item.id, item.batchNo, item.imei, item.serial)}
-                        className="icon-btn danger"
-                        style={{
-                          minWidth: 112,
-                          height: 36,
-                          borderRadius: 10,
-                          marginLeft: 0
-                        }}
-                      >
-                        Quitar
-                      </button>
-                    </div>
                     </div>
                   ))}
                 </div>
@@ -2873,19 +2663,37 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
           </div>
         )}
 
-        <div className={`pos-cart-summary${shouldCollapsePhonePayment && !isPhonePaymentPanelOpen ? ' phone-collapsed' : ''}`} style={{ padding: 16, borderTop: '1px solid var(--border)', backgroundColor: 'var(--bg)' }}>
-          {showPhoneCheckoutContext && (
-            <>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '1.2rem', fontWeight: 'bold', marginBottom: !isQuoteMode ? 8 : 16, color: 'var(--text)' }}>
-                <span>Total:</span>
-                <span>{formatMoney(total)}</span>
-              </div>
-              {!isQuoteMode && (
-                <div className="pos-cart-summary-meta">
-                  {cart.length} producto(s) | {totalUnits} unidad(es)
+        <div
+          className={`pos-cart-summary${shouldCollapsePhonePayment && !isPhonePaymentPanelOpen ? ' phone-collapsed' : ''}${showDesktopCheckout ? ' pos-checkout-visible' : ''}${!isPhoneViewport && cart.length === 0 ? ' desktop-collapsed' : ''}`}
+        >
+          {showCartChrome && (
+            isQuoteMode ? (
+              <div className="pos-checkout-total-bar">
+                <div className="pos-checkout-total-row">
+                  <span>Total</span>
+                  <strong>{formatMoney(total)}</strong>
                 </div>
-              )}
-            </>
+              </div>
+            ) : (
+              <div className="pos-checkout-summary-card">
+                <div className="pos-checkout-summary-top pos-checkout-summary-top--solo">
+                  <div className="pos-checkout-summary-total">
+                    <span className="pos-checkout-summary-label">Total</span>
+                    <strong className="pos-checkout-summary-amount">{formatMoney(total)}</strong>
+                  </div>
+                </div>
+                <div className="pos-checkout-summary-stats pos-checkout-summary-stats--inline">
+                  <span className="pos-checkout-stat-chip">
+                    <span className="pos-checkout-stat-value">{cart.length}</span>
+                    <span className="pos-checkout-stat-label">{cart.length === 1 ? 'producto' : 'productos'}</span>
+                  </span>
+                  <span className="pos-checkout-stat-chip">
+                    <span className="pos-checkout-stat-value">{totalUnits}</span>
+                    <span className="pos-checkout-stat-label">{totalUnits === 1 ? 'unidad' : 'unidades'}</span>
+                  </span>
+                </div>
+              </div>
+            )
           )}
 
           {shouldCollapsePhonePayment && (
@@ -2894,12 +2702,12 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
                 <>
                   <button
                     type="button"
-                    onClick={() => setIsPhonePaymentPanelOpen(true)}
+                    onClick={isQuoteMode ? () => setIsPhonePaymentPanelOpen(true) : handleSendToCashRegister}
                     disabled={cart.length === 0 || loading}
                     className="primary-btn"
                     style={{ width: '100%' }}
                   >
-                    {isQuoteMode ? 'Confirmar cotización' : (canOperateCash ? 'Confirmar pago' : 'Confirmar venta')}
+                    {isQuoteMode ? 'Confirmar cotización' : (loading ? 'Procesando...' : 'Enviar a caja')}
                   </button>
                   <button
                     type="button"
@@ -2949,483 +2757,271 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
           )}
 
           {!isQuoteMode && showExpandedPaymentPanel && (
-            <div style={{ marginBottom: 16 }}>
-              <div style={{ marginBottom: 14, padding: 12, borderRadius: 10, border: '1px solid rgba(59, 130, 246, 0.25)', background: 'rgba(59, 130, 246, 0.08)', color: 'var(--text)' }}>
-                <div style={{ fontWeight: 700, marginBottom: 4 }}>Flujo vendedor + caja</div>
-                <div style={{ fontSize: '0.9rem', color: 'var(--muted)' }}>
-                  {canOperateCash
-                    ? 'Puedes enviar esta venta a caja para que el cajero la cobre después. Si esta caja está abierta para tu usuario, también puedes cobrarla aquí mismo.'
-                    : 'Tu usuario puede preparar la venta y enviarla a caja para que el cajero la cobre. El cobro directo no está habilitado para este rol.'}
-                </div>
-              </div>
-              <>
-              <label style={{ display: 'block', marginBottom: 8, fontWeight: 'bold', color: 'var(--muted)' }}>Tipo de venta:</label>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <button
-                onClick={() => setPaymentMethod('CASH')}
-                style={{
-                  padding: 8,
-                  border: `1px solid ${paymentMethod === 'CASH' ? '#2ecc71' : 'var(--border)'}`,
-                  backgroundColor: paymentMethod === 'CASH' ? 'rgba(46, 204, 113, 0.1)' : 'var(--modal)',
-                  color: paymentMethod === 'CASH' ? '#2ecc71' : 'var(--muted)',
-                  borderRadius: 6,
-                  cursor: 'pointer',
-                  fontWeight: paymentMethod === 'CASH' ? 'bold' : 'normal'
-                }}
-              >
-                💵 Efectivo
-              </button>
-              <button
-                onClick={() => setPaymentMethod('CARD')}
-                style={{
-                  padding: 8,
-                  border: `1px solid ${paymentMethod === 'CARD' ? '#3498db' : 'var(--border)'}`,
-                  backgroundColor: paymentMethod === 'CARD' ? 'rgba(52, 152, 219, 0.1)' : 'var(--modal)',
-                  color: paymentMethod === 'CARD' ? '#3498db' : 'var(--muted)',
-                  borderRadius: 6,
-                  cursor: 'pointer',
-                  fontWeight: paymentMethod === 'CARD' ? 'bold' : 'normal'
-                }}
-              >
-                💳 Tarjeta
-              </button>
-              <button
-                onClick={() => setPaymentMethod('DEPOSIT')}
-                style={{
-                  padding: 8,
-                  border: `1px solid ${paymentMethod === 'DEPOSIT' ? '#9b59b6' : 'var(--border)'}`,
-                  backgroundColor: paymentMethod === 'DEPOSIT' ? 'rgba(155, 89, 182, 0.1)' : 'var(--modal)',
-                  color: paymentMethod === 'DEPOSIT' ? '#9b59b6' : 'var(--muted)',
-                  borderRadius: 6,
-                  cursor: 'pointer',
-                  fontWeight: paymentMethod === 'DEPOSIT' ? 'bold' : 'normal'
-                }}
-              >
-                🏦 Depósito
-              </button>
-              <button
-                onClick={() => {
-                  setPaymentMethod('CREDIT')
-                  setCreditInlineAlert(null)
-                  if (!selectedCustomer) {
-                    setCreditInlineAlert({ kind: 'error', text: 'Selecciona un cliente antes de ingresar a crédito.' })
-                    return
-                  }
-                  if (!creditContractPayload) {
-                    openCreditContractModal()
-                    return
-                  }
-                  regenerateCreditInstallments(creditInstallments.length || 1)
-                }}
-                style={{
-                  padding: 8,
-                  border: `1px solid ${paymentMethod === 'CREDIT' ? '#e67e22' : 'var(--border)'}`,
-                  backgroundColor: paymentMethod === 'CREDIT' ? 'rgba(230, 126, 34, 0.1)' : 'var(--modal)',
-                  color: paymentMethod === 'CREDIT' ? '#e67e22' : 'var(--muted)',
-                  borderRadius: 6,
-                  cursor: 'pointer',
-                  fontWeight: paymentMethod === 'CREDIT' ? 'bold' : 'normal'
-                }}
-              >
-                📝 Crédito
-              </button>
-            </div>
-
-            <div style={{ marginTop: 16 }}>
-              {canOperateCash && paymentMethod === 'CASH' && (
-                <div>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 'bold', color: 'var(--muted)' }}>Cantidad Recibida:</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    value={receivedAmount}
-                    onChange={e => setReceivedAmount(e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: 12,
-                      fontSize: '1.2rem',
-                      border: '1px solid var(--border)',
-                      borderRadius: 6,
-                      background: 'var(--modal)',
-                      color: 'var(--text)'
-                    }}
-                    placeholder="0.00"
-                  />
-                  <div style={{ marginTop: 8, fontSize: '1.1rem', fontWeight: 'bold', color: (parseFloat(receivedAmount) || 0) >= total ? '#2ecc71' : '#ef4444' }}>
-                    Cambio: {formatMoney(Math.max(0, (parseFloat(receivedAmount) || 0) - total))}
-                  </div>
-                </div>
-              )}
-
-              {canOperateCash && (paymentMethod === 'CARD' || paymentMethod === 'DEPOSIT') && (
-                <div>
-                  <label style={{ display: 'block', marginBottom: 8, fontWeight: 'bold', color: 'var(--muted)' }}>Número de Referencia:</label>
-                  <input
-                    type="text"
-                    value={referenceNumber}
-                    onChange={e => setReferenceNumber(e.target.value)}
-                    style={{
-                      width: '100%',
-                      padding: 12,
-                      fontSize: '1rem',
-                      border: '1px solid var(--border)',
-                      borderRadius: 6,
-                      background: 'var(--modal)',
-                      color: 'var(--text)'
-                    }}
-                    placeholder="Ingrese número de referencia / operación"
-                  />
-                </div>
-              )}
-
-              {!canOperateCash && (paymentMethod === 'CASH' || paymentMethod === 'CARD' || paymentMethod === 'DEPOSIT') && (
-                <div style={{ padding: 12, borderRadius: 10, border: '1px solid rgba(148, 163, 184, 0.25)', background: 'var(--surface)', color: 'var(--muted)', fontWeight: 700 }}>
-                  El cobro lo realiza Caja. La referencia/comprobante se captura al cobrar.
-                </div>
-              )}
-
-              {paymentMethod === 'CREDIT' && (
-                <div style={{ display: 'grid', gap: 12 }}>
-                  {creditInlineAlert && (
-                    <div
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 10,
-                        border: creditInlineAlert.kind === 'error'
-                          ? '1px solid rgba(239, 68, 68, 0.25)'
-                          : (creditInlineAlert.kind === 'warn'
-                            ? '1px solid rgba(245, 158, 11, 0.25)'
-                            : '1px solid rgba(22, 163, 74, 0.25)'),
-                        background: creditInlineAlert.kind === 'error'
-                          ? 'rgba(239, 68, 68, 0.08)'
-                          : (creditInlineAlert.kind === 'warn'
-                            ? 'rgba(245, 158, 11, 0.08)'
-                            : 'rgba(22, 163, 74, 0.08)'),
-                        color: creditInlineAlert.kind === 'error'
-                          ? '#ef4444'
-                          : (creditInlineAlert.kind === 'warn' ? '#f59e0b' : '#16a34a'),
-                        fontWeight: 800
-                      }}
-                    >
-                      {creditInlineAlert.text}
-                    </div>
-                  )}
-                  <div style={{ padding: 12, borderRadius: 10, background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.28)' }}>
-                    <div style={{ fontWeight: 700, marginBottom: 4, color: '#b45309' }}>Venta a crédito por cuotas</div>
-                    <div style={{ fontSize: '0.9rem', color: 'var(--text)' }}>
-                      Define el plan de abonos con monto y fecha de vencimiento para cada cuota.
-                    </div>
-                    {!selectedCustomer && (
-                      <div style={{ marginTop: 8, fontSize: '0.9rem', color: '#dc2626', fontWeight: 600 }}>
-                        Selecciona un cliente antes de confirmar la venta a crédito.
-                      </div>
-                    )}
-                  </div>
-
-                  <div style={{ padding: 12, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--modal)', display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
-                    <div style={{ display: 'grid', gap: 4 }}>
-                      <div style={{ fontWeight: 800, color: 'var(--text)' }}>Contrato</div>
-                      <div style={{ fontSize: '0.85rem', color: creditContractPayload ? '#16a34a' : '#dc2626', fontWeight: 700 }}>
-                        {creditContractPayload ? 'Contrato firmado listo' : 'Obligatorio antes de confirmar'}
-                      </div>
-                    </div>
-                    <button type="button" onClick={openCreditContractModal} className="btn-secondary" disabled={!selectedCustomer}>
-                      {creditContractPayload ? 'Editar' : 'Completar'}
-                    </button>
-                  </div>
-
-                  <div style={{ display: 'grid', gap: 10 }}>
-                    <div>
-                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 'bold', color: 'var(--muted)' }}>Enganche</label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.01"
-                        value={creditDownPayment}
-                        onChange={e => setCreditDownPayment(e.target.value)}
-                        style={{
-                          width: '100%',
-                          padding: 10,
-                          border: '1px solid var(--border)',
-                          borderRadius: 6,
-                          background: 'var(--modal)',
-                          color: 'var(--text)'
-                        }}
-                      />
-                      <div style={{ marginTop: 6, fontSize: 12, color: 'var(--muted)' }}>
-                        Saldo a crédito: <strong style={{ color: 'var(--text)' }}>{formatMoney(creditBaseTotal)}</strong>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'end' }}>
-                    <div style={{ flex: '1 1 120px' }}>
-                      <label style={{ display: 'block', marginBottom: 6, fontWeight: 'bold', color: 'var(--muted)' }}>Cantidad de cuotas</label>
-                      <input
-                        type="number"
-                        min="1"
-                        max="36"
-                        value={creditInstallments.length}
-                        onChange={e => regenerateCreditInstallments(Number(e.target.value || 1))}
-                        style={{
-                          width: '100%',
-                          padding: 10,
-                          border: '1px solid var(--border)',
-                          borderRadius: 6,
-                          background: 'var(--modal)',
-                          color: 'var(--text)'
-                        }}
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => regenerateCreditInstallments(creditInstallments.length || 1)}
-                      className="btn-secondary"
-                    >
-                      Repartir monto
-                    </button>
-                    <button
-                      type="button"
-                      onClick={addCreditInstallment}
-                      className="btn-secondary"
-                    >
-                      Agregar cuota
-                    </button>
-                  </div>
-
-                  <div style={{ display: 'grid', gap: 10 }}>
-                    {creditInstallments.map((installment, index) => (
-                      <div key={`${index}_${installment.dueDate}`} style={{ display: 'grid', gridTemplateColumns: isPhoneViewport ? '1fr' : '110px 1fr 1fr auto', gap: 8, alignItems: 'end', padding: 10, borderRadius: 10, border: '1px solid var(--border)', background: 'var(--modal)' }}>
-                        <div style={{ fontWeight: 700, color: 'var(--text)' }}>Cuota {index + 1}</div>
-                        <div>
-                          <label style={{ display: 'block', marginBottom: 6, fontSize: '0.85rem', color: 'var(--muted)' }}>Monto</label>
-                          <input
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            value={installment.amount}
-                            onChange={e => updateCreditInstallment(index, 'amount', e.target.value)}
-                            style={{ width: '100%', padding: 10, border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg)', color: 'var(--text)' }}
-                          />
-                        </div>
-                        <div>
-                          <label style={{ display: 'block', marginBottom: 6, fontSize: '0.85rem', color: 'var(--muted)' }}>Vence el</label>
-                          <input
-                            type="date"
-                            value={installment.dueDate}
-                            onChange={e => updateCreditInstallment(index, 'dueDate', e.target.value)}
-                            style={{ width: '100%', padding: 10, border: '1px solid var(--border)', borderRadius: 6, background: 'var(--bg)', color: 'var(--text)' }}
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => removeCreditInstallment(index)}
-                          className="btn-secondary"
-                          disabled={creditInstallments.length <= 1}
-                        >
-                          Quitar
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 10 }}>
-                    <div style={{ padding: 10, borderRadius: 8, background: 'var(--modal)', border: '1px solid var(--border)' }}>
-                      <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>Total venta</div>
-                      <div style={{ fontWeight: 700, marginTop: 4, color: 'var(--text)' }}>{formatMoney(total)}</div>
-                    </div>
-                    <div style={{ padding: 10, borderRadius: 8, background: 'var(--modal)', border: '1px solid var(--border)' }}>
-                      <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>Total cuotas</div>
-                      <div style={{ fontWeight: 700, marginTop: 4, color: 'var(--text)' }}>{formatMoney(creditInstallmentsTotal)}</div>
-                    </div>
-                    <div style={{ padding: 10, borderRadius: 8, background: 'var(--modal)', border: '1px solid var(--border)' }}>
-                      <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>Diferencia</div>
-                      <div style={{ fontWeight: 700, marginTop: 4, color: Math.abs(creditDifference) < 0.01 ? '#16a34a' : '#dc2626' }}>
-                        {formatMoney(Math.abs(creditDifference))}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-                    <div
-                      style={{
-                        padding: '8px 12px',
-                        borderRadius: 10,
-                        border: creditPlanConfirmed ? '1px solid rgba(22, 163, 74, 0.28)' : '1px solid rgba(239, 68, 68, 0.22)',
-                        background: creditPlanConfirmed ? 'rgba(22, 163, 74, 0.08)' : 'rgba(239, 68, 68, 0.06)',
-                        color: creditPlanConfirmed ? '#16a34a' : '#dc2626',
-                        fontWeight: 900,
-                        whiteSpace: 'nowrap'
-                      }}
-                    >
-                      {creditPlanConfirmed ? 'Plan confirmado' : 'Plan sin confirmar'}
-                    </div>
-
-                    <button
-                      type="button"
-                      disabled={creditPlanConfirmed}
-                      onClick={() => {
-                        setCreditInlineAlert(null)
-                        if (!selectedCustomer) {
-                          setCreditInlineAlert({ kind: 'error', text: 'Selecciona un cliente antes de confirmar el plan.' })
-                          return
-                        }
-                        if (!creditContractPayload) {
-                          setCreditInlineAlert({ kind: 'error', text: 'Completa el contrato y la firma antes de confirmar el plan.' })
-                          openCreditContractModal()
-                          return
-                        }
-                        if (creditDownPaymentAmount >= total - 0.01) {
-                          setCreditInlineAlert({ kind: 'error', text: 'El enganche debe ser menor al total de la venta.' })
-                          return
-                        }
-                        const creditPlan = validateCreditInstallments(creditInstallments, creditBaseTotal)
-                        if (!creditPlan.valid) {
-                          setCreditInlineAlert({ kind: 'error', text: creditPlan.error })
-                          return
-                        }
-                        setCreditPlanConfirmed(true)
-                        setCreditInlineAlert({ kind: 'ok', text: 'Plan de crédito confirmado.' })
-                      }}
-                      className="btn-secondary"
-                    >
-                      Confirmar plan
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-              </>
-            </div>
-          )}
-
-          {!isQuoteMode && showExpandedPaymentPanel && (
-            <>
-              <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 0, width: '100%', marginBottom: 10, fontSize: '0.95rem', color: 'var(--text)', cursor: 'pointer', whiteSpace: 'nowrap' }}>
-                <input
-                  type="checkbox"
-                  checked={shouldPrintTicket}
-                  onChange={e => setShouldPrintTicket(e.target.checked)}
-                  style={{ margin: 0 }}
-                />
-                <span style={{ whiteSpace: 'nowrap' }}>Imprimir ticket</span>
-              </label>
-            </>
-          )}
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {isQuoteMode ? showExpandedPaymentPanel && (
-              <button
-                onClick={handleGenerateQuote}
-                disabled={cart.length === 0 || loading}
-                style={{
-                  width: '100%',
-                  padding: 15,
-                  backgroundColor: '#2563eb',
-                  color: 'white',
-                  border: 'none',
-                  borderRadius: 6,
-                  fontSize: '1.05rem',
-                  fontWeight: 'bold',
-                  cursor: cart.length === 0 || loading ? 'not-allowed' : 'pointer',
-                  opacity: cart.length === 0 || loading ? 0.7 : 1
-                }}
-              >
-                {loading ? 'Generando...' : 'Generar cotización'}
-              </button>
-            ) : showExpandedPaymentPanel ? (
-              <>
+            <div className="pos-cart-summary-actions pos-checkout-actions pos-checkout-actions--seller">
+              <div className="pos-checkout-action-buttons pos-checkout-action-buttons--solo">
                 <button
+                  type="button"
+                  className="pos-checkout-btn pos-checkout-btn--send pos-checkout-btn--primary-solo"
                   onClick={handleSendToCashRegister}
                   disabled={cart.length === 0 || loading}
-                  style={{
-                    width: '100%',
-                    padding: 15,
-                    backgroundColor: '#2563eb',
-                    color: 'white',
-                    border: 'none',
-                    borderRadius: 6,
-                    fontSize: '1.02rem',
-                    fontWeight: 'bold',
-                    cursor: cart.length === 0 || loading ? 'not-allowed' : 'pointer',
-                    opacity: cart.length === 0 || loading ? 0.7 : 1
-                  }}
                 >
                   {loading ? 'Procesando...' : 'Enviar a caja'}
                 </button>
-                <button
-                  onClick={handleCheckout}
-                  disabled={cart.length === 0 || loading || !canOperateCash}
-                  style={{
-                    width: '100%',
-                    padding: 16,
-                    backgroundColor: '#16a34a',
-                    color: 'white',
-                    border: 'none',
-                    borderRadius: 6,
-                    fontSize: '1.1rem',
-                    fontWeight: 'bold',
-                    cursor: cart.length === 0 || loading || !canOperateCash ? 'not-allowed' : 'pointer',
-                    opacity: cart.length === 0 || loading || !canOperateCash ? 0.7 : 1
-                  }}
-                >
-                  {loading ? 'Procesando...' : 'Cobrar ahora'}
-                </button>
-              </>
-            ) : null}
-
-            {!isQuoteMode && lastSale && showExpandedPaymentPanel && (
-                <div
-                  style={{
-                    width: '100%',
-                    padding: 12,
-                    backgroundColor: 'transparent',
-                    color: 'var(--muted)',
-                    border: '1px solid var(--border)',
-                    borderRadius: 6,
-                    fontSize: '0.95rem',
-                    fontWeight: 600,
-                    textAlign: 'center'
-                  }}
-                >
-                   {lastSale.paymentDetails?.paymentMethod === 'PENDING'
-                     ? `Última orden enviada a caja: #${lastSale.saleId}`
-                     : `Última venta registrada: #${lastSale.saleId}`}
-                </div>
-            )}
-            {isQuoteMode && lastQuote && showExpandedPaymentPanel && (
-              <div
-                style={{
-                  width: '100%',
-                  padding: 12,
-                  backgroundColor: 'transparent',
-                  color: 'var(--muted)',
-                  border: '1px solid var(--border)',
-                  borderRadius: 6,
-                  fontSize: '0.95rem',
-                  fontWeight: 600,
-                  textAlign: 'center'
-                }}
-              >
-                Ultima cotización generada: {lastQuote.quoteNo}
               </div>
-            )}
-          </div>
-        </div>
+              {lastSale && (
+                <div className="pos-checkout-last-sale">
+                  {lastSale.paymentDetails?.paymentMethod === 'PENDING'
+                    ? `Última orden enviada a caja: #${lastSale.saleId}`
+                    : `Última venta registrada: #${lastSale.saleId}`}
+                </div>
+              )}
+            </div>
+          )}
 
-        {!isPhoneViewport && renderHeldSalesSection(showPhoneProductsOnly)}
+          {isQuoteMode && showExpandedPaymentPanel && (
+            <div className="pos-cart-summary-actions pos-checkout-actions">
+              <div className="pos-checkout-action-buttons pos-checkout-action-buttons--solo">
+                <button
+                  type="button"
+                  className="pos-checkout-btn pos-checkout-btn--primary pos-checkout-btn--primary-solo"
+                  onClick={handleGenerateQuote}
+                  disabled={cart.length === 0 || loading}
+                >
+                  {loading ? 'Generando...' : 'Generar cotización'}
+                </button>
+              </div>
+              {lastQuote && (
+                <div className="pos-checkout-last-sale">
+                  Última cotización: {lastQuote.quoteNo}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
+      {isSendIntentModalOpen && (
+        <div
+          className="pos-held-sales-modal-overlay pos-modal-overlay--locked"
+          role="presentation"
+        >
+          <div
+            className={`pos-held-sales-modal pos-send-intent-modal${isPhoneViewport ? ' pos-held-sales-modal--sheet' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pos-send-intent-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="pos-held-sales-modal-head">
+              <div>
+                <h2 id="pos-send-intent-title" className="pos-held-sales-modal-title">Enviar a caja</h2>
+                <p className="pos-held-sales-modal-sub">Indica si la venta llegará a caja como crédito.</p>
+              </div>
+              <button type="button" className="pos-held-sales-modal-close" onClick={() => setIsSendIntentModalOpen(false)}>
+                Cerrar
+              </button>
+            </div>
+            <div className="pos-send-intent-body">
+              <button type="button" className="pos-send-intent-btn pos-send-intent-btn--standard" onClick={() => { void handleSendAsStandard() }}>
+                <span className="pos-send-intent-btn-title">Contado / otro método</span>
+                <span className="pos-send-intent-btn-sub">Caja elige efectivo, tarjeta o depósito al cobrar</span>
+              </button>
+              <button type="button" className="pos-send-intent-btn pos-send-intent-btn--credit" onClick={handleSendAsCredit}>
+                <span className="pos-send-intent-btn-title">Venta a crédito</span>
+                <span className="pos-send-intent-btn-sub">Contrato, enganche y plan de cuotas antes de enviar</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isCreditPlanModalOpen && (
+        <div
+          className="pos-held-sales-modal-overlay pos-modal-overlay--locked"
+          role="presentation"
+        >
+          <div
+            className={`pos-held-sales-modal pos-credit-plan-modal${isPhoneViewport ? ' pos-held-sales-modal--sheet' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pos-credit-plan-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="pos-held-sales-modal-head">
+              <div>
+                <h2 id="pos-credit-plan-title" className="pos-held-sales-modal-title">Plan de crédito</h2>
+                <p className="pos-held-sales-modal-sub">
+                  Enganche y cuotas para enviar a caja · Saldo: {formatMoney(creditBaseTotal)}
+                </p>
+              </div>
+              <button type="button" className="pos-held-sales-modal-close" onClick={() => cancelSendCreditFlow()}>
+                Cancelar
+              </button>
+            </div>
+            <div className="pos-credit-plan-body">
+              {creditInlineAlert && (
+                <div className={`pos-credit-plan-alert pos-credit-plan-alert--${creditInlineAlert.kind}`}>
+                  {creditInlineAlert.text}
+                </div>
+              )}
+              <div className="pos-credit-plan-row">
+                <label className="pos-credit-plan-label">Enganche ({config?.currency})</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  className="pos-credit-plan-input"
+                  value={creditDownPayment}
+                  onChange={e => setCreditDownPayment(e.target.value)}
+                />
+              </div>
+              <div className="pos-credit-plan-row pos-credit-plan-row--split">
+                <label className="pos-credit-plan-label">Cuotas</label>
+                <div className="pos-credit-plan-split">
+                  <input
+                    type="number"
+                    min="1"
+                    max="48"
+                    className="pos-credit-plan-input pos-credit-plan-input--narrow"
+                    value={creditInstallments.length}
+                    onChange={e => regenerateCreditInstallments(Math.max(1, Number(e.target.value) || 1))}
+                  />
+                  <button type="button" className="pos-credit-plan-secondary" onClick={() => regenerateCreditInstallments(creditInstallments.length)}>
+                    Repartir saldo
+                  </button>
+                </div>
+              </div>
+              <div className="pos-credit-plan-installments">
+                {creditInstallments.map((installment, index) => (
+                  <div key={index} className="pos-credit-plan-installment">
+                    <span className="pos-credit-plan-installment-no">#{index + 1}</span>
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      className="pos-credit-plan-input"
+                      value={installment.amount}
+                      onChange={e => updateCreditInstallment(index, 'amount', e.target.value)}
+                    />
+                    <input
+                      type="date"
+                      className="pos-credit-plan-input"
+                      value={installment.dueDate}
+                      onChange={e => updateCreditInstallment(index, 'dueDate', e.target.value)}
+                    />
+                  </div>
+                ))}
+              </div>
+              <div className={`pos-credit-plan-diff${Math.abs(creditDifference) <= 0.01 ? ' ok' : ''}`}>
+                Diferencia cuotas vs saldo: {formatMoney(creditDifference)}
+              </div>
+              {!creditContractPayload && (
+                <button type="button" className="pos-credit-plan-secondary pos-credit-plan-secondary--block" onClick={openCreditContractModal}>
+                  Completar contrato de crédito
+                </button>
+              )}
+              <button
+                type="button"
+                className="pos-checkout-btn pos-checkout-btn--send pos-checkout-btn--primary-solo"
+                disabled={loading || !creditContractPayload || Math.abs(creditDifference) > 0.01}
+                onClick={() => { void handleConfirmCreditPlanAndSend() }}
+              >
+                {loading ? 'Enviando...' : 'Enviar a caja (crédito)'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isHeldSalesModalOpen && (
+        <div
+          className="pos-held-sales-modal-overlay"
+          role="presentation"
+          onClick={() => setIsHeldSalesModalOpen(false)}
+        >
+          <div
+            className={`pos-held-sales-modal${isPhoneViewport ? ' pos-held-sales-modal--sheet' : ''}`}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="pos-held-sales-modal-title"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="pos-held-sales-modal-head">
+              <div>
+                <h2 id="pos-held-sales-modal-title" className="pos-held-sales-modal-title">
+                  {heldOrderLabel}
+                </h2>
+                <p className="pos-held-sales-modal-sub">
+                  {heldSales.length} {heldSales.length === 1 ? 'registro' : 'registros'} guardados en este dispositivo
+                </p>
+              </div>
+              <button
+                type="button"
+                className="pos-held-sales-modal-close"
+                onClick={() => setIsHeldSalesModalOpen(false)}
+              >
+                Cerrar
+              </button>
+            </div>
+
+            <div className="pos-held-sales-modal-list">
+              {heldSales.length === 0 ? (
+                <div className="pos-held-sales-empty">
+                  <p>{emptyHeldOrderLabel}</p>
+                  <p className="pos-held-sales-empty-hint">
+                    Usa <strong>En espera</strong> en la barra del carrito para guardar la venta actual sin perderla.
+                  </p>
+                </div>
+              ) : (
+                heldSales.map(sale => (
+                  <article key={sale.id} className="pos-held-sales-card">
+                    <div className="pos-held-sales-card-main">
+                      <div className="pos-held-sales-card-info">
+                        <div className="pos-held-sales-card-name">{sale.name}</div>
+                        <div className="pos-held-sales-card-meta">
+                          {sale.customerName || 'Cliente general'} · {sale.cart.length} ítem(s)
+                        </div>
+                        <div className="pos-held-sales-card-meta">
+                          {formatDateTime(new Date(sale.savedAt))}
+                        </div>
+                      </div>
+                      <div className="pos-held-sales-card-total">{formatMoney(sale.total)}</div>
+                    </div>
+                    <div className="pos-held-sales-card-actions">
+                      <button
+                        type="button"
+                        className="pos-held-sales-btn pos-held-sales-btn--resume"
+                        onClick={() => resumeHeldSale(sale.id)}
+                      >
+                        Retomar
+                      </button>
+                      <button
+                        type="button"
+                        className="pos-held-sales-btn pos-held-sales-btn--delete"
+                        onClick={() => deleteHeldSale(sale.id)}
+                      >
+                        Eliminar
+                      </button>
+                    </div>
+                  </article>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {creditContractModalOpen && (
-        <div style={{
+        <div
+          className="pos-modal-overlay--locked"
+          style={{
           position: 'fixed',
           inset: 0,
           background: 'rgba(0,0,0,0.6)',
           display: 'flex',
           justifyContent: 'center',
           alignItems: isPhoneViewport ? 'flex-end' : 'center',
-          zIndex: 1001,
+          zIndex: sendCreditFlowActive ? 1650 : 1001,
           padding: isPhoneViewport ? 0 : 16
         }}>
           <div className="responsive-modal" style={{
@@ -3442,7 +3038,9 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
             <h2 style={{ marginTop: 0, marginBottom: 16 }}>Contrato de crédito</h2>
 
             <div style={{ marginBottom: 14, fontSize: 12, color: 'var(--muted)' }}>
-              Este paso es obligatorio antes de confirmar una venta a crédito.
+              {sendCreditFlowActive
+                ? 'Completa y guarda el contrato para continuar con el plan de cuotas y enviar la venta a caja.'
+                : 'Este paso es obligatorio antes de confirmar una venta a crédito.'}
             </div>
 
             <div style={{ display: 'grid', gridTemplateColumns: isPhoneViewport ? '1fr' : '1fr 1fr', gap: 12 }}>
@@ -3590,7 +3188,7 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10, flexWrap: 'wrap', flexDirection: isPhoneViewport ? 'column' : 'row', marginTop: 18 }}>
               <button
                 type="button"
-                onClick={() => { setCreditContractModalOpen(false); setCreditContractSignatureFile(null) }}
+                onClick={closeCreditContractModal}
                 className="btn-secondary"
               >
                 Cancelar
@@ -3609,7 +3207,9 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
 
       {/* Customer Modal */}
       {isCustomerModalOpen && (
-        <div className="modal-overlay" style={{
+        <div
+          className="modal-overlay pos-modal-overlay--locked"
+          style={{
           position: 'fixed',
           top: 0,
           left: 0,
@@ -3621,7 +3221,10 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
           justifyContent: 'center',
           zIndex: 1000
         }}>
-          <div className="modal-content" style={{
+          <div
+            className="modal-content"
+            onClick={e => e.stopPropagation()}
+            style={{
             backgroundColor: 'var(--modal)',
             padding: 24,
             borderRadius: 16,
@@ -4175,31 +3778,6 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
                 </table>
               )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Cash Register Closed Warning */}
-      {canOperateCash && isCashOpen === false && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 2000 }}>
-          <div style={{ background: 'var(--modal)', padding: 30, borderRadius: 16, width: 400, textAlign: 'center', boxShadow: '0 10px 40px rgba(0,0,0,0.5)', border: '1px solid var(--border)' }}>
-            <div style={{ marginBottom: 15, display: 'flex', justifyContent: 'center' }}>
-              <svg width="56" height="56" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" style={{ color: 'var(--text)' }}>
-                <rect x="3" y="11" width="18" height="11" rx="2"></rect>
-                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
-              </svg>
-            </div>
-            <h2 style={{ marginTop: 0, marginBottom: 15, color: 'var(--text)' }}>Caja Cerrada</h2>
-            <p style={{ color: 'var(--muted)', marginBottom: 25, lineHeight: 1.5 }}>
-              Debes realizar la apertura de caja antes de poder realizar ventas.
-            </p>
-            <button
-              onClick={() => navigate('/cash-register')}
-              className="btn-primary"
-              style={{ width: '100%', padding: '12px 0', fontSize: '1.1rem' }}
-            >
-              Ir a Apertura de Caja
-            </button>
           </div>
         </div>
       )}

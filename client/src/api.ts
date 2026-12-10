@@ -36,6 +36,7 @@ function shouldSkipKeyForUppercase(key: string, url?: string) {
   const k = key.toLowerCase()
   // En rutas de auth, no modificar email ni password
   if (isAuthUrl(url) && (k === 'password' || k === 'email')) return true
+  if (k === 'startdate' || k === 'enddate' || k === 'paymentmethod' || k === 'statusfilter') return true
   // Enviar intactos los campos JSON en FormData para productos
   if (k === 'batches' || k === 'imeis' || k === 'serials') return true
   return false
@@ -381,6 +382,7 @@ export async function getSales(params: { page?: number; limit?: number; search?:
       netTotal: number
       totalProfit: number
       cancelledCount: number
+      cancelledTotal: number
       byMethod: Record<string, number>
     }
     byUser: Array<{
@@ -391,6 +393,13 @@ export async function getSales(params: { page?: number; limit?: number; search?:
       total: number
       profit: number
       cancelledCount: number
+      cancelledTotal: number
+      byMethod: {
+        CASH: number
+        CARD: number
+        DEPOSIT: number
+        CREDIT: number
+      }
     }>
   }
 }
@@ -425,6 +434,8 @@ export async function getMySalesReport(params: { limit?: number; search?: string
       records: number
       netTotal: number
       cancelledCount: number
+      cancelledTotal: number
+      byMethod: Record<string, number>
     }
   }
 }

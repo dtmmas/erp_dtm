@@ -60,7 +60,7 @@ export default function Login() {
                   autoComplete="username"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
-                  placeholder="Correo"
+                  placeholder="nombre@empresa.com"
                 />
               </div>
 

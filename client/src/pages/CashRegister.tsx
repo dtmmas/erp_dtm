@@ -155,6 +155,11 @@ export default function CashRegister() {
     customerName: string
     sellerName: string
     itemsCount: number
+    pendingPaymentMethod?: 'CASH' | 'CARD' | 'DEPOSIT' | 'CREDIT' | null
+    pendingReferenceNumber?: string | null
+    pendingDownPaymentAmount?: number | null
+    pendingDownPaymentMethod?: 'CASH' | 'CARD' | 'DEPOSIT' | null
+    pendingDownPaymentReference?: string | null
   }>>([])
   const [users, setUsers] = useState<Array<{ id: number; name: string; role_name?: string }>>([])
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null)
@@ -181,6 +186,11 @@ export default function CashRegister() {
     customerName: string
     sellerName: string
     itemsCount: number
+    pendingPaymentMethod?: 'CASH' | 'CARD' | 'DEPOSIT' | 'CREDIT' | null
+    pendingReferenceNumber?: string | null
+    pendingDownPaymentAmount?: number | null
+    pendingDownPaymentMethod?: 'CASH' | 'CARD' | 'DEPOSIT' | null
+    pendingDownPaymentReference?: string | null
   } | null>(null)
   const [collectingPayment, setCollectingPayment] = useState(false)
   const [collectPaymentMethod, setCollectPaymentMethod] = useState<'CASH' | 'CARD' | 'DEPOSIT' | 'CREDIT'>('CASH')
@@ -191,7 +201,7 @@ export default function CashRegister() {
   const [collectCreditInstallments, setCollectCreditInstallments] = useState<CreditInstallmentDraft[]>(() => buildCreditInstallmentDrafts(0, 1))
   const [collectCreditFrequency, setCollectCreditFrequency] = useState<CreditInstallmentFrequency>('MONTHLY')
   const [collectCreditDownPayment, setCollectCreditDownPayment] = useState('0')
-  const [collectCreditDownPaymentMethod, setCollectCreditDownPaymentMethod] = useState<'CASH' | 'CARD' | 'DEPOSIT'>('CASH')
+  const [collectCreditDownPaymentMethod, setCollectCreditDownPaymentMethod] = useState<'CASH' | 'CARD' | 'DEPOSIT' | null>(null)
   const [collectCreditDownPaymentReference, setCollectCreditDownPaymentReference] = useState('')
   const [collectCreditDownPaymentDocument, setCollectCreditDownPaymentDocument] = useState<File | null>(null)
   const [collectCreditDownPaymentDocumentPreview, setCollectCreditDownPaymentDocumentPreview] = useState<string>('')
@@ -560,6 +570,10 @@ export default function CashRegister() {
     }
   }
 
+  const isPreparedCreditPendingSale = (sale?: { pendingPaymentMethod?: string | null } | null) => (
+    String(sale?.pendingPaymentMethod || '').toUpperCase() === 'CREDIT'
+  )
+
   const openCollectModal = (sale: {
     id: number
     docNo: string
@@ -574,21 +588,22 @@ export default function CashRegister() {
     pendingDownPaymentMethod?: 'CASH' | 'CARD' | 'DEPOSIT' | null
     pendingDownPaymentReference?: string | null
   }) => {
+    const preparedCredit = isPreparedCreditPendingSale(sale)
+    setCollectInlineAlert(null)
     setCollectingSale(sale)
-    const plannedMethod = String(sale.pendingPaymentMethod || '').toUpperCase()
-    if (plannedMethod === 'CARD' || plannedMethod === 'DEPOSIT' || plannedMethod === 'CREDIT') setCollectPaymentMethod(plannedMethod as any)
-    else setCollectPaymentMethod('CASH')
+    setCollectPaymentMethod(preparedCredit ? 'CREDIT' : 'CASH')
     setCollectReceivedAmount(String(sale.total))
     setCollectReferenceNumber(String(sale.pendingReferenceNumber || ''))
     setCollectPaymentDocument(null)
     setCollectCreditFrequency('MONTHLY')
-    setCollectCreditDownPayment(String(sale.pendingDownPaymentAmount ?? 0))
-    const plannedDownPaymentMethod = String(sale.pendingDownPaymentMethod || '').toUpperCase()
-    if (plannedDownPaymentMethod === 'CARD' || plannedDownPaymentMethod === 'DEPOSIT') setCollectCreditDownPaymentMethod(plannedDownPaymentMethod as any)
-    else setCollectCreditDownPaymentMethod('CASH')
-    setCollectCreditDownPaymentReference(String(sale.pendingDownPaymentReference || ''))
+    const engancheAmount = Math.max(0, Math.round(Number(sale.pendingDownPaymentAmount ?? 0) * 100) / 100)
+    setCollectCreditDownPayment(String(engancheAmount))
+    setCollectCreditDownPaymentReference('')
     setCollectCreditDownPaymentDocument(null)
-    setCollectCreditInstallments(buildCreditInstallmentDrafts(Number(sale.total || 0), 1, undefined, 'MONTHLY'))
+    setCollectCreditDownPaymentMethod(engancheAmount > 0 ? null : 'CASH')
+    if (!preparedCredit) {
+      setCollectCreditInstallments(buildCreditInstallmentDrafts(Number(sale.total || 0), 1, undefined, 'MONTHLY'))
+    }
     setShowCollectModal(true)
   }
 
@@ -649,6 +664,10 @@ export default function CashRegister() {
       return
     }
     if (collectPaymentMethod === 'CREDIT' && collectDownPaymentAmount > 0) {
+      if (!collectCreditDownPaymentMethod) {
+        setCollectInlineAlert({ kind: 'error', text: 'Selecciona el método de pago con el que cobrarás el enganche.' })
+        return
+      }
       if ((collectCreditDownPaymentMethod === 'CARD' || collectCreditDownPaymentMethod === 'DEPOSIT') && !collectCreditDownPaymentReference.trim()) {
         setCollectInlineAlert({ kind: 'error', text: 'Debes ingresar la referencia del enganche.' })
         return
@@ -709,11 +728,13 @@ export default function CashRegister() {
         changeAmount: collectPaymentMethod === 'CASH' ? change : 0,
         referenceNumber: (collectPaymentMethod === 'CARD' || collectPaymentMethod === 'DEPOSIT') ? collectReferenceNumber : null,
         downPaymentAmount: collectPaymentMethod === 'CREDIT' ? collectDownPaymentAmount : undefined,
-        downPaymentMethod: collectPaymentMethod === 'CREDIT' ? collectCreditDownPaymentMethod : undefined,
+        downPaymentMethod: collectPaymentMethod === 'CREDIT'
+          ? (collectDownPaymentAmount > 0 ? collectCreditDownPaymentMethod || undefined : 'CASH')
+          : undefined,
         downPaymentReference: collectPaymentMethod === 'CREDIT' ? collectCreditDownPaymentReference : undefined,
       },
       collectPaymentMethod === 'DEPOSIT' ? collectPaymentDocument : null,
-      collectPaymentMethod === 'CREDIT' && collectCreditDownPaymentMethod === 'DEPOSIT'
+      collectPaymentMethod === 'CREDIT' && collectCreditDownPaymentMethod === 'DEPOSIT' && collectDownPaymentAmount > 0
         ? collectCreditDownPaymentDocument
         : null)
       setShowCollectModal(false)
@@ -980,12 +1001,22 @@ export default function CashRegister() {
                   </div>
                   <div style={{ color: 'var(--muted)', fontSize: '0.92rem' }}>
                     Ítems: {sale.itemsCount} | Total: <strong style={{ color: 'var(--text)' }}>{formatMoney(sale.total)}</strong>
+                    {isPreparedCreditPendingSale(sale) && (
+                      <span style={{ marginLeft: 8, padding: '2px 8px', borderRadius: 999, background: 'rgba(245, 158, 11, 0.14)', color: '#b45309', fontWeight: 800, fontSize: '0.78rem' }}>
+                        Crédito
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: isMobileViewport ? 'stretch' : 'center' }}>
                   {isOwnCash ? (
-                    <button type="button" className="btn-primary" onClick={() => openCollectModal(sale)} style={{ width: isMobileViewport ? '100%' : 'auto' }}>
-                      Cobrar
+                    <button
+                      type="button"
+                      className={`btn-primary btn-collect${isPreparedCreditPendingSale(sale) ? ' btn-collect--credit' : ''}`}
+                      onClick={() => openCollectModal(sale)}
+                      style={{ width: isMobileViewport ? '100%' : 'auto' }}
+                    >
+                      {isPreparedCreditPendingSale(sale) ? 'Verificar crédito' : 'Cobrar'}
                     </button>
                   ) : (
                     <div style={{ padding: '10px 12px', borderRadius: 10, background: 'rgba(59, 130, 246, 0.08)', color: 'var(--muted)', fontSize: '0.9rem' }}>
@@ -1219,7 +1250,12 @@ export default function CashRegister() {
       )}
 
       {showCollectModal && collectingSale && (
-        <Modal mobile={isMobileViewport} width={720} onClose={() => setShowCollectModal(false)} title={`Cobrar venta #${collectingSale.id}`}>
+        <Modal
+          mobile={isMobileViewport}
+          width={720}
+          onClose={() => setShowCollectModal(false)}
+          title={isPreparedCreditPendingSale(collectingSale) ? `Crédito · venta #${collectingSale.id}` : `Cobrar venta #${collectingSale.id}`}
+        >
           <div style={{ marginBottom: 16, padding: 14, background: 'var(--bg)', borderRadius: 10 }}>
             <div style={{ marginBottom: 6 }}><strong>Cliente:</strong> {collectingSale.customerName}</div>
             <div style={{ marginBottom: 6 }}><strong>Vendedor:</strong> {collectingSale.sellerName}</div>
@@ -1278,18 +1314,33 @@ export default function CashRegister() {
                 )}
               </div>
             )}
-            <div style={{ marginBottom: 15 }}>
-              <label style={{ display: 'block', marginBottom: 8 }}>Tipo de venta (definido por vendedor)</label>
-              <div style={{ padding: 10, borderRadius: 10, background: 'var(--bg)', border: '1px solid var(--border)', fontWeight: 800 }}>
-                {collectPaymentMethod === 'CREDIT'
-                  ? 'Crédito (por cuotas)'
-                  : (collectPaymentMethod === 'CARD'
-                    ? 'Contado (Tarjeta)'
-                    : (collectPaymentMethod === 'DEPOSIT'
-                      ? 'Contado (Depósito / Transferencia)'
-                      : 'Contado (Efectivo)'))}
+            {isPreparedCreditPendingSale(collectingSale) ? (
+              <div style={{ marginBottom: 15, padding: '10px 12px', borderRadius: 10, background: 'rgba(245, 158, 11, 0.12)', border: '1px solid rgba(245, 158, 11, 0.28)', color: 'var(--text)', fontWeight: 800, fontSize: '0.86rem' }}>
+                Venta a crédito preparada por el vendedor: verifica contrato y cuotas; si hay enganche, elige su método de pago en caja y confirma el cobro.
               </div>
-            </div>
+            ) : (
+              <div style={{ marginBottom: 15 }}>
+                <label style={{ display: 'block', marginBottom: 8, fontWeight: 800 }}>Forma de pago</label>
+                <div className="pos-pay-methods" role="group" aria-label="Forma de pago">
+                  {([
+                    { id: 'CASH' as const, label: 'Efectivo' },
+                    { id: 'CARD' as const, label: 'Tarjeta' },
+                    { id: 'DEPOSIT' as const, label: 'Depósito' },
+                    { id: 'CREDIT' as const, label: 'Crédito' },
+                  ]).map(option => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      className={`pos-pay-method pos-pay-method--${option.id.toLowerCase()}${collectPaymentMethod === option.id ? ' active' : ''}`}
+                      onClick={() => setCollectPaymentMethod(option.id)}
+                      disabled={collectingPayment}
+                    >
+                      {option.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {collectPaymentMethod === 'CASH' && (
               <div style={{ marginBottom: 15 }}>
@@ -1350,7 +1401,7 @@ export default function CashRegister() {
             {collectPaymentMethod === 'CREDIT' && (
               <div style={{ display: 'grid', gap: 12, marginBottom: 15 }}>
                 <div style={{ padding: 12, borderRadius: 10, background: 'rgba(245, 158, 11, 0.1)', color: 'var(--text)' }}>
-                  Venta a crédito preparada por el vendedor. Caja únicamente registra el cobro del enganche.
+                  Venta a crédito: valida el contrato; si hay enganche, indica con qué método se cobrará.
                 </div>
 
                 <div style={{ padding: 12, borderRadius: 10, background: 'rgba(59, 130, 246, 0.12)', color: 'var(--text)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
@@ -1387,16 +1438,48 @@ export default function CashRegister() {
                           style={{ width: '100%', padding: 10, borderRadius: 8, background: 'var(--bg)', color: 'var(--text)', border: '1px solid var(--border)' }}
                         />
                       </div>
-                      <div>
-                        <label style={{ display: 'block', marginBottom: 6, fontWeight: 700, color: 'var(--muted)' }}>Método</label>
-                        <input
-                          type="text"
-                          value={collectCreditDownPaymentMethod === 'CARD' ? 'Tarjeta' : (collectCreditDownPaymentMethod === 'DEPOSIT' ? 'Depósito / Transferencia' : 'Efectivo')}
-                          disabled
-                          style={{ width: '100%', padding: 10, borderRadius: 8, background: 'var(--bg)', color: 'var(--text)', border: '1px solid var(--border)' }}
-                        />
-                      </div>
-                      {(collectCreditDownPaymentMethod === 'CARD' || collectCreditDownPaymentMethod === 'DEPOSIT') && (
+                      {collectDownPaymentAmount > 0 && (
+                        <div>
+                          <label style={{ display: 'block', marginBottom: 8, fontWeight: 800 }}>
+                            Método de pago del enganche
+                            <span style={{ color: '#dc2626', marginLeft: 4 }}>*</span>
+                          </label>
+                          <p style={{ margin: '0 0 10px', fontSize: '0.85rem', color: 'var(--muted)', fontWeight: 600 }}>
+                            Indica cómo se cobrará el enganche de {formatMoney(collectDownPaymentAmount)}.
+                          </p>
+                          <div className="pos-pay-methods pos-pay-methods--enganche" role="group" aria-label="Método de pago del enganche">
+                            {([
+                              { id: 'CASH' as const, label: 'Efectivo' },
+                              { id: 'CARD' as const, label: 'Tarjeta' },
+                              { id: 'DEPOSIT' as const, label: 'Depósito' },
+                            ]).map(option => (
+                              <button
+                                key={option.id}
+                                type="button"
+                                className={`pos-pay-method pos-pay-method--${option.id.toLowerCase()}${collectCreditDownPaymentMethod === option.id ? ' active' : ''}`}
+                                onClick={() => {
+                                  setCollectCreditDownPaymentMethod(option.id)
+                                  if (option.id === 'CASH') {
+                                    setCollectCreditDownPaymentReference('')
+                                    setCollectCreditDownPaymentDocument(null)
+                                  } else if (option.id === 'CARD') {
+                                    setCollectCreditDownPaymentDocument(null)
+                                  }
+                                }}
+                                disabled={collectingPayment}
+                              >
+                                {option.label}
+                              </button>
+                            ))}
+                          </div>
+                          {!collectCreditDownPaymentMethod && (
+                            <div style={{ marginTop: 8, fontSize: '0.82rem', color: '#b45309', fontWeight: 700 }}>
+                              Obligatorio: elige un método antes de confirmar el cobro.
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {collectDownPaymentAmount > 0 && (collectCreditDownPaymentMethod === 'CARD' || collectCreditDownPaymentMethod === 'DEPOSIT') && (
                         <div>
                           <label style={{ display: 'block', marginBottom: 6, fontWeight: 700, color: 'var(--muted)' }}>Referencia</label>
                           <input
@@ -1488,12 +1571,19 @@ export default function CashRegister() {
               </div>
             )}
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', flexDirection: isMobileViewport ? 'column' : 'row', gap: 10 }}>
+            <div className={`cash-modal-actions${isMobileViewport ? ' cash-modal-actions--stack' : ''}`}>
               <button type="button" onClick={() => setShowCollectModal(false)} className="btn-secondary" style={{ width: isMobileViewport ? '100%' : 'auto' }} disabled={collectingPayment}>
                 Cancelar
               </button>
-              <button type="submit" className="btn-primary" style={{ width: isMobileViewport ? '100%' : 'auto' }} disabled={collectingPayment}>
-                {collectingPayment ? 'Cobrando...' : 'Confirmar cobro'}
+              <button
+                type="submit"
+                className={`btn-primary${isPreparedCreditPendingSale(collectingSale) ? ' btn-collect--credit' : ''}`}
+                style={{ width: isMobileViewport ? '100%' : 'auto' }}
+                disabled={collectingPayment}
+              >
+                {collectingPayment
+                  ? 'Cobrando...'
+                  : (isPreparedCreditPendingSale(collectingSale) ? 'Confirmar crédito y cobro' : 'Confirmar cobro')}
               </button>
             </div>
           </form>

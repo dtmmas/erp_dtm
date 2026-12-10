@@ -46,6 +46,8 @@ export default function Layout() {
   }, [mobileMenuOpen])
 
   const isAdmin = String(user?.role || '').toUpperCase() === 'ADMIN'
+  const isCashierRole = String(user?.role || '').toUpperCase() === 'CAJERO'
+  const showMySalesNav = hasPermission('sales:read') && !isAdmin && !isCashierRole
   const canManageProducts = String(user?.role || '').toUpperCase() === 'ADMIN' || hasPermission('products:write')
   const productsMenuLabel = canManageProducts ? 'Productos' : 'Catalogo de productos'
   const defaultHomePath = isAdmin ? '/dashboard' : '/products'
@@ -388,7 +390,8 @@ export default function Layout() {
                 <span>REPORTES</span>
               </button>
               <div className="nav-panel">
-                {hasPermission('sales:read') && (user?.role === 'ADMIN' ? <Link to="/sales">Historial Ventas</Link> : <Link to="/my-sales">Mis Ventas</Link>)}
+                {isAdmin && hasPermission('sales:read') && <Link to="/sales">Ventas y vendedores</Link>}
+                {showMySalesNav && <Link to="/my-sales">Mis Ventas</Link>}
                 {canAccessCash && !isAdmin && <Link to="/my-collections">Mis Cobros</Link>}
                 {hasPermission('credits:read') && <Link to="/credit-reports">Reporte Créditos</Link>}
                 {(hasPermission('cash:view') || hasPermission('cash:close')) && <Link to="/cash-history">Cierres de Caja</Link>}
@@ -524,10 +527,10 @@ export default function Layout() {
                 {showReportsMenu && (
                   renderMobileMenuSection('reportes', 'Reportes', 'reports', (
                     <>
-                      {hasPermission('sales:read') &&
-                        (user?.role === 'ADMIN'
-                          ? renderMobileMenuLinkCard('/sales', 'Historial ventas', 'Ventas registradas', 'reports')
-                          : renderMobileMenuLinkCard('/my-sales', 'Mis ventas', 'Historial personal', 'reports'))}
+                      {isAdmin && hasPermission('sales:read') &&
+                        renderMobileMenuLinkCard('/sales', 'Ventas y vendedores', 'Total y desglose por vendedor', 'reports')}
+                      {showMySalesNav &&
+                        renderMobileMenuLinkCard('/my-sales', 'Mis ventas', 'Historial personal', 'reports')}
                       {canAccessCash && !isAdmin && renderMobileMenuLinkCard('/my-collections', 'Mis cobros', 'Ventas cobradas por ti', 'reports')}
                       {hasPermission('credits:read') && renderMobileMenuLinkCard('/credit-reports', 'Créditos', 'Reporte de cobros', 'reports')}
                       {(hasPermission('cash:view') || hasPermission('cash:close')) &&
