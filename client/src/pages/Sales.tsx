@@ -12,6 +12,7 @@ import { aggregateSalesByMethod, normalizeSalesByMethod, sumMethodBuckets } from
 import SaleItemProductMeta from '../components/SaleItemProductMeta'
 import { resolveSaleItemDescription } from '../utils/saleTicketItem'
 import { appendThermalTicketItems, estimateThermalTicketHeight } from '../utils/saleTicketItem'
+import SaleInvoiceNoField from '../components/SaleInvoiceNoField'
 
 interface Sale {
   id: number
@@ -33,6 +34,7 @@ interface Sale {
   seller_name?: string | null
   cost_total?: number
   profit?: number
+  invoice_no?: string | null
 }
 
 interface SaleItem {
@@ -995,6 +997,7 @@ export default function Sales() {
               <th style={{ padding: 12, textAlign: 'left' }}>Responsable</th>
               <th style={{ padding: 12, textAlign: 'left' }}>Cliente</th>
               <th style={{ padding: 12, textAlign: 'left' }}>Método</th>
+              <th style={{ padding: 12, textAlign: 'left' }}>Factura</th>
               <th style={{ padding: 12, textAlign: 'center' }}>Estado</th>
               <th style={{ padding: 12, textAlign: 'right' }}>Total</th>
               <th style={{ padding: 12, textAlign: 'right' }}>Utilidad</th>
@@ -1003,9 +1006,9 @@ export default function Sales() {
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={9} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>Cargando...</td></tr>
+              <tr><td colSpan={10} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>Cargando...</td></tr>
             ) : sales.length === 0 ? (
-              <tr><td colSpan={9} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>No se encontraron ventas</td></tr>
+              <tr><td colSpan={10} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>No se encontraron ventas</td></tr>
             ) : (
               sales.map(sale => (
                 <tr key={sale.id} style={{ borderBottom: '1px solid var(--border)' }}>
@@ -1036,6 +1039,7 @@ export default function Sales() {
                       {getPaymentMethodLabel(sale.payment_method, sale.is_credit)}
                     </span>
                   </td>
+                  <td style={{ padding: 12 }}>{sale.invoice_no || '—'}</td>
                   <td style={{ padding: 12, textAlign: 'center' }}>
                     {renderSaleStatusBadge(sale)}
                   </td>
@@ -1180,6 +1184,14 @@ export default function Sales() {
                         <span style={{ color: '#2ecc71', fontWeight: 600 }}>PAGADO</span>
                     )}
                   </div>
+                </div>
+
+                <div style={{ marginBottom: 24, background: 'var(--bg)', padding: 16, borderRadius: 8, border: '1px solid var(--border)' }}>
+                  <SaleInvoiceNoField
+                    saleId={selectedSale.id}
+                    invoiceNo={selectedSale.invoice_no}
+                    readOnly
+                  />
                 </div>
 
                 {isMobileViewport ? (

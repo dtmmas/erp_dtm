@@ -38,6 +38,8 @@ const permissionCatalog = [
   ['sales:read', 'Ver historial de ventas'],
   ['sales:create', 'Realizar ventas'],
   ['sales:cancel', 'Anular ventas'],
+  ['sales:invoice:read', 'Ver numero de factura en ventas'],
+  ['sales:invoice:write', 'Registrar numero de factura en ventas propias'],
   ['credits:read', 'Reporte de creditos'],
   ['credits:write', 'Gestion de creditos'],
   ['config:read', 'Ver configuracion'],

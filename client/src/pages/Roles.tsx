@@ -38,7 +38,7 @@ const GROUP_LABELS: Record<string, string> = {
   cash: 'Caja',
 }
 
-const ACTION_ORDER = ['read', 'write', 'create', 'cancel', 'open', 'close', 'movements', 'access', 'change_price', 'manual_price']
+const ACTION_ORDER = ['read', 'write', 'create', 'cancel', 'invoice:read', 'invoice:write', 'open', 'close', 'movements', 'access', 'change_price', 'manual_price']
 
 function getPermissionGroup(code: string) {
   const [group] = String(code || '').split(':')

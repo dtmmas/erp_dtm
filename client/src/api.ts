@@ -424,6 +424,7 @@ export async function getMySalesReport(params: { limit?: number; search?: string
       cancellation_reason?: string
       seller_id?: number | null
       seller_name?: string | null
+      invoice_no?: string | null
     }>
     pagination: {
       total: number
@@ -477,6 +478,11 @@ export async function getMyCollectionsReport(params: { limit?: number; search?: 
 export async function getSaleDetails(id: number) {
   const { data } = await api.get(`/sales/${id}`)
   return data
+}
+
+export async function updateSaleInvoiceNo(saleId: number, invoiceNo: string) {
+  const { data } = await api.patch(`/sales/${saleId}/invoice-no`, { invoiceNo })
+  return data as { success: boolean; invoice_no: string }
 }
 
 export async function cancelSale(id: number, reason: string) {

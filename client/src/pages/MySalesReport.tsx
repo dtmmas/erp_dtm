@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Navigate } from 'react-router-dom'
 import { getMySalesReport, getSaleDetails } from '../api'
 import { useAuthStore } from '../store/auth'
+import SaleInvoiceNoField from '../components/SaleInvoiceNoField'
 import { useConfigStore } from '../store/config'
 import { formatDate, formatDateTime } from '../utils/date'
 import { formatMoney as formatCurrency, formatNumber } from '../utils/currency'
@@ -26,6 +27,8 @@ interface Sale {
   cancellation_reason?: string
   pending_payment_method?: string | null
   seller_name?: string | null
+  seller_id?: number | null
+  invoice_no?: string | null
 }
 
 interface SaleItem {
@@ -51,6 +54,8 @@ interface SaleDetail extends Sale {
   customer_document?: string
   customer_address?: string
   customer_phone?: string
+  seller_id?: number | null
+  invoice_no?: string | null
 }
 
 interface ReportSummary {
@@ -172,7 +177,19 @@ function getSaleStatusLabel(sale: Pick<Sale, 'status' | 'payment_method' | 'is_c
 
 export default function MySalesReport() {
   const user = useAuthStore(s => s.user)
+  const hasExplicitPermission = useAuthStore(s => s.hasExplicitPermission)
   const isCashierRole = String(user?.role || '').toUpperCase() === 'CAJERO'
+  const isAdminUser = String(user?.role || '').toUpperCase() === 'ADMIN'
+  const canRegisterInvoice = !isAdminUser && hasExplicitPermission('sales:invoice:write')
+  const canViewInvoice = canRegisterInvoice || hasExplicitPermission('sales:invoice:read')
+
+  const canEditSaleInvoice = (sale: Sale | SaleDetail) => {
+    if (!canRegisterInvoice) return false
+    if (Number(sale.seller_id || 0) !== Number(user?.id || 0)) return false
+    const status = String(sale.status || 'COMPLETED').toUpperCase()
+    if (status === 'CANCELLED' || status === 'PENDING_PAYMENT') return false
+    return true
+  }
 
   const today = new Date()
   const todayString = formatInputDate(today)
@@ -456,6 +473,7 @@ export default function MySalesReport() {
               <th style={{ padding: 12, textAlign: 'left' }}>Fecha</th>
               <th style={{ padding: 12, textAlign: 'left' }}>Cliente</th>
               <th style={{ padding: 12, textAlign: 'left' }}>Método</th>
+              {canViewInvoice && <th style={{ padding: 12, textAlign: 'left' }}>Factura</th>}
               <th style={{ padding: 12, textAlign: 'center' }}>Estado</th>
               <th style={{ padding: 12, textAlign: 'right' }}>Total</th>
               <th style={{ padding: 12, textAlign: 'center' }}>Acciones</th>
@@ -463,9 +481,9 @@ export default function MySalesReport() {
           </thead>
           <tbody>
             {loading ? (
-              <tr><td colSpan={7} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>Cargando...</td></tr>
+              <tr><td colSpan={canViewInvoice ? 8 : 7} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>Cargando...</td></tr>
             ) : sales.length === 0 ? (
-              <tr><td colSpan={7} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>No se encontraron ventas</td></tr>
+              <tr><td colSpan={canViewInvoice ? 8 : 7} style={{ padding: 24, textAlign: 'center', color: 'var(--muted)' }}>No se encontraron ventas</td></tr>
             ) : (
               sales.map(sale => (
                 <tr key={sale.id} style={{ borderBottom: '1px solid var(--border)' }}>
@@ -480,6 +498,9 @@ export default function MySalesReport() {
                   </td>
                   <td style={{ padding: 12 }}>{sale.customer_name || 'General'}</td>
                   <td style={{ padding: 12 }}>{getPaymentMethodLabel(sale.payment_method, sale.is_credit)}</td>
+                  {canViewInvoice && (
+                    <td style={{ padding: 12 }}>{sale.invoice_no || '—'}</td>
+                  )}
                   <td style={{ padding: 12, textAlign: 'center' }}>
                     {getSaleStatusLabel(sale, appliedFilters.paymentMethod)}
                   </td>
@@ -518,6 +539,27 @@ export default function MySalesReport() {
                   <div><strong style={{ display: 'block', fontSize: 13, color: 'var(--muted)', marginBottom: 2 }}>Total</strong><span style={{ fontWeight: 600, fontSize: 16 }}>{formatMoney(selectedSale.total)}</span></div>
                   <div><strong style={{ display: 'block', fontSize: 13, color: 'var(--muted)', marginBottom: 2 }}>Responsable</strong>{selectedSale.seller_name || 'SIN USUARIO'}</div>
                 </div>
+
+                {canViewInvoice && (
+                  <div style={{ marginBottom: 24, background: 'var(--bg)', padding: 16, borderRadius: 8, border: '1px solid var(--border)' }}>
+                    <SaleInvoiceNoField
+                      saleId={selectedSale.id}
+                      invoiceNo={selectedSale.invoice_no}
+                      readOnly={!canEditSaleInvoice(selectedSale)}
+                      onSaved={invoice_no => {
+                        setSelectedSale(prev => prev ? { ...prev, invoice_no } : prev)
+                        setSales(prev => prev.map(sale => sale.id === selectedSale.id ? { ...sale, invoice_no } : sale))
+                      }}
+                    />
+                    {canRegisterInvoice && !canEditSaleInvoice(selectedSale) && (
+                      <p style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--muted)' }}>
+                        {Number(selectedSale.seller_id || 0) !== Number(user?.id || 0)
+                          ? 'Solo puedes registrar factura en ventas realizadas por ti.'
+                          : 'No se puede registrar factura en ventas canceladas o pendientes de cobro.'}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {isMobileViewport ? (
                   <div style={{ display: 'grid', gap: 10, marginBottom: 24 }}>

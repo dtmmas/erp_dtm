@@ -10,6 +10,26 @@ import { projectRoot, uploadsDir } from '../paths.js'
 
 const router = express.Router()
 
+function canUserReadSaleInvoiceNo(user, sellerId) {
+  if (isAdminUser(user)) return true
+  if (hasExplicitUserPermission(user, 'sales:invoice:read')) return true
+  const currentUserId = Number(user?.id || 0)
+  if (hasExplicitUserPermission(user, 'sales:invoice:write') && Number(sellerId || 0) === currentUserId) {
+    return true
+  }
+  return false
+}
+
+function maskSaleInvoiceFields(user, row) {
+  if (!row || typeof row !== 'object') return row
+  const sellerId = Number(row.seller_id || 0)
+  if (!canUserReadSaleInvoiceNo(user, sellerId)) {
+    row.invoice_no = null
+    row.invoice_no_updated_at = null
+  }
+  return row
+}
+
 function pickProductDescription(row, fallback = '') {
   const fallbackText = String(fallback || '').trim()
   if (fallbackText) return fallbackText
@@ -264,6 +284,25 @@ async function ensureSalesSchema(db) {
     await db.query('ALTER TABLE sales ADD COLUMN pending_down_payment_reference VARCHAR(160) NULL')
   }
 
+  if (!(await columnExists(db, 'sales', 'invoice_no'))) {
+    await db.query('ALTER TABLE sales ADD COLUMN invoice_no VARCHAR(80) NULL')
+  }
+
+  if (!(await columnExists(db, 'sales', 'invoice_no_updated_at'))) {
+    await db.query('ALTER TABLE sales ADD COLUMN invoice_no_updated_at DATETIME NULL')
+  }
+
+  const salesInvoicePermissions = [
+    ['sales:invoice:read', 'Ver numero de factura en ventas'],
+    ['sales:invoice:write', 'Registrar numero de factura en ventas propias'],
+  ]
+  for (const [code, description] of salesInvoicePermissions) {
+    const [rows] = await db.query('SELECT id FROM permissions WHERE code = ? LIMIT 1', [code])
+    if (!rows.length) {
+      await db.query('INSERT INTO permissions (code, description) VALUES (?, ?)', [code, description])
+    }
+  }
+
   // Completa ventas históricas usando primero inventory_movements y luego caja.
   await db.query(`
     UPDATE sales s
@@ -474,8 +513,8 @@ function getSalesFilters(req, context, forceUserId = null, options = {}) {
   }
 
   if (search) {
-    where.push(`(s.doc_no LIKE ? OR c.name LIKE ? OR s.id = ? OR ${context.sellerNameExpr} LIKE ?)`)
-    params.push(`%${search}%`, `%${search}%`, Number(search) || 0, `%${search}%`)
+    where.push(`(s.doc_no LIKE ? OR COALESCE(s.invoice_no, '') LIKE ? OR c.name LIKE ? OR s.id = ? OR ${context.sellerNameExpr} LIKE ?)`)
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`, Number(search) || 0, `%${search}%`)
   }
   if (startDate) {
     if (isRealizedFilter) {
@@ -694,8 +733,8 @@ function getCollectedSalesFilters(req, context, collectorUserId) {
   const params = [collectorUserId]
 
   if (search) {
-    where.push(`(s.doc_no LIKE ? OR c.name LIKE ? OR s.id = ? OR ${context.sellerNameExpr} LIKE ?)`)
-    params.push(`%${search}%`, `%${search}%`, Number(search) || 0, `%${search}%`)
+    where.push(`(s.doc_no LIKE ? OR COALESCE(s.invoice_no, '') LIKE ? OR c.name LIKE ? OR s.id = ? OR ${context.sellerNameExpr} LIKE ?)`)
+    params.push(`%${search}%`, `%${search}%`, `%${search}%`, Number(search) || 0, `%${search}%`)
   }
 
   if (startDate) {
@@ -871,7 +910,7 @@ router.get('/', authMiddleware, async (req, res) => {
     }
 
     return res.json({
-      data: rows,
+      data: rows.map(row => maskSaleInvoiceFields(req.user, row)),
       pagination: {
         total: totalRecords,
         limit,
@@ -993,7 +1032,7 @@ router.get('/my-report', authMiddleware, async (req, res) => {
     }
 
     return res.json({
-      data: rows,
+      data: rows.map(row => maskSaleInvoiceFields(req.user, row)),
       pagination: {
         total: Number(countRows?.[0]?.total || 0),
         limit,
@@ -2650,6 +2689,66 @@ router.get('/credits/upcoming/list', authMiddleware, async (req, res) => {
   }
 })
 
+router.patch('/:id/invoice-no', authMiddleware, async (req, res) => {
+  try {
+    if (isAdminUser(req.user)) {
+      return res.status(403).json({ error: 'Los administradores solo pueden visualizar el numero de factura' })
+    }
+    if (!hasExplicitUserPermission(req.user, 'sales:invoice:write')) {
+      return res.status(403).json({ error: 'No tienes permiso para registrar numero de factura' })
+    }
+
+    const saleId = Number(req.params.id || 0)
+    const invoiceNo = String(req.body?.invoiceNo ?? req.body?.invoice_no ?? '').trim()
+    if (!saleId) return res.status(400).json({ error: 'Venta invalida' })
+    if (!invoiceNo) return res.status(400).json({ error: 'Ingrese el numero de factura' })
+    if (invoiceNo.length > 80) return res.status(400).json({ error: 'Numero de factura demasiado largo' })
+
+    const pool = await getPool()
+    await ensureSalesSchema(pool)
+    const context = await buildSalesContext(pool)
+    const currentUserId = Number(req.user?.id || 0)
+    if (!currentUserId) return res.status(403).json({ error: 'Usuario no valido' })
+
+    const [saleRows] = await pool.query(
+      `
+        SELECT s.id, s.status, ${context.sellerIdExpr} AS seller_id
+        FROM sales s
+        ${context.baseJoins}
+        ${context.sellerJoin}
+        WHERE s.id = ?
+        LIMIT 1
+      `,
+      [saleId]
+    )
+    if (!saleRows.length) return res.status(404).json({ error: 'Venta no encontrada' })
+
+    const sale = saleRows[0]
+    const status = String(sale.status || 'COMPLETED').toUpperCase()
+    if (status === 'CANCELLED') {
+      return res.status(400).json({ error: 'No se puede registrar factura en una venta cancelada' })
+    }
+    if (status === 'PENDING_PAYMENT') {
+      return res.status(400).json({ error: 'La venta aun esta pendiente de cobro' })
+    }
+
+    const sellerId = Number(sale.seller_id || 0)
+    if (sellerId !== currentUserId) {
+      return res.status(403).json({ error: 'Solo puedes registrar factura en tus propias ventas' })
+    }
+
+    await pool.query(
+      'UPDATE sales SET invoice_no = ?, invoice_no_updated_at = NOW() WHERE id = ?',
+      [invoiceNo, saleId]
+    )
+
+    return res.json({ success: true, invoice_no: invoiceNo })
+  } catch (err) {
+    console.error('Sale invoice-no PATCH error:', err)
+    return res.status(500).json({ error: 'Server error' })
+  }
+})
+
 // Obtener detalle de una venta
 router.get('/:id', authMiddleware, async (req, res) => {
   try {
@@ -2668,8 +2767,8 @@ router.get('/:id', authMiddleware, async (req, res) => {
         accessClauses.push('s.warehouse_id = ?')
         saleParams.push(userWarehouseId)
       }
-      if (context.hasSalesUserId && currentUserId > 0) {
-        accessClauses.push('s.user_id = ?')
+      if (currentUserId > 0) {
+        accessClauses.push(`${context.sellerIdExpr} = ?`)
         saleParams.push(currentUserId)
       }
       ownerFilter = accessClauses.length > 0
@@ -2699,6 +2798,12 @@ router.get('/:id', authMiddleware, async (req, res) => {
       return res.status(404).json({ error: 'Venta no encontrada' })
     }
     const sale = saleRows[0]
+    const canReadInvoiceNo = canUserReadSaleInvoiceNo(req.user, sale.seller_id)
+
+    if (!canReadInvoiceNo) {
+      sale.invoice_no = null
+      sale.invoice_no_updated_at = null
+    }
 
     // Items
     const [items] = await pool.query(`
