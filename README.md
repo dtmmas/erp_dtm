@@ -232,6 +232,21 @@ sudo certbot --nginx -d tu-dominio.com -d www.tu-dominio.com
 
 ### 9. Actualizar proyecto en produccion
 
+**VPS compartido (produccion actual de este repo): solo Yatir.**
+
+- Carpeta: `/var/www/yatir`
+- PM2: `yatir-api`
+- Health: `http://127.0.0.1:4103/api/health`
+- Desde Windows (usuario `agenteia`, clave `~/.ssh/agente_vps`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy\hostinger\update-yatir-remote.ps1
+```
+
+No actualices desde este repositorio `farmesperanza`, `farmangelitos`, `tiendadtmpos` ni otras carpetas del mismo servidor; usan otros codigos o clientes.
+
+Instalacion generica (referencia / otro host):
+
 ```bash
 cd /var/www/tiendadtmpos
 git pull origin main

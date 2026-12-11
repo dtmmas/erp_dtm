@@ -2,6 +2,9 @@
 
 set -euo pipefail
 
+# erp_dtm en el VPS compartido: usar PROJECT_DIR=/var/www/yatir APP_NAME=yatir-api HEALTH_URL=http://localhost:4103/api/health
+# No ejecutar por defecto contra otras apps del mismo servidor.
+
 PROJECT_DIR="${PROJECT_DIR:-/var/www/tiendadtmpos}"
 APP_NAME="${APP_NAME:-tiendadtmpos-api}"
 HEALTH_URL="${HEALTH_URL:-http://localhost:4003/api/health}"

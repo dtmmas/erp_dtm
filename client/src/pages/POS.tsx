@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { api, getCashStatus, getCreditContractBySale, getProducts } from '../api'
 import { useConfigStore } from '../store/config'
 import { useAuthStore } from '../store/auth'
@@ -284,9 +285,12 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
   ])
   const guatemalaDepartments = useMemo(() => GUATEMALA_DEPARTMENTS.map(d => d.name), [])
   const guatemalaMunicipalities = useMemo(() => getGuatemalaMunicipalities(creditContractCustomer.department), [creditContractCustomer.department])
-  const [isCustomerModalOpen, setIsCustomerModalOpen] = useState(false)
+  const [customerDialogOpen, setCustomerDialogOpen] = useState(false)
+  const [customerDialogView, setCustomerDialogView] = useState<'pick' | 'create'>('pick')
+  const [customerPickerSearch, setCustomerPickerSearch] = useState('')
   const [isMobileCartOpen, setIsMobileCartOpen] = useState(false)
   const [isPhoneViewport, setIsPhoneViewport] = useState(false)
+  const [isCompactPosViewport, setIsCompactPosViewport] = useState(false)
   const [isPhonePaymentPanelOpen, setIsPhonePaymentPanelOpen] = useState(false)
   const [isHeldSalesModalOpen, setIsHeldSalesModalOpen] = useState(false)
   const [isSendIntentModalOpen, setIsSendIntentModalOpen] = useState(false)
@@ -390,6 +394,7 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     const mediaQuery = window.matchMedia('(max-width: 768px)')
     const syncMobileCart = (event?: MediaQueryListEvent) => {
       const isMobile = event ? event.matches : mediaQuery.matches
+      setIsCompactPosViewport(isMobile)
       if (!isMobile) {
         setIsMobileCartOpen(false)
       }
@@ -981,6 +986,49 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
   const showDesktopCheckout = !isPhoneViewport && cart.length > 0
   const showExpandedPaymentPanel = !shouldCollapsePhonePayment || isPhonePaymentPanelOpen
   const showCartItemsPanel = !shouldCollapsePhonePayment || !isPhonePaymentPanelOpen
+  const showCustomerPicker = !isQuoteMode && (isCompactPosViewport ? isMobileCartOpen : showCartChrome)
+  const showCustomerPickerInSummary = Boolean(
+    showCustomerPicker
+    && isPhoneViewport
+    && shouldCollapsePhonePayment
+    && !isPhonePaymentPanelOpen,
+  )
+  const showCustomerPickerAtTop = showCustomerPicker && !showCustomerPickerInSummary
+
+  const selectedCustomerRow = useMemo(
+    () => (selectedCustomer ? customers.find(customer => customer.id === selectedCustomer) : undefined),
+    [customers, selectedCustomer],
+  )
+
+  const filteredCustomersForPicker = useMemo(() => {
+    const query = customerPickerSearch.trim().toLowerCase()
+    if (!query) return customers
+    return customers.filter(customer => {
+      const name = String(customer.name || '').toLowerCase()
+      const document = String(customer.document || '').toLowerCase()
+      const phone = String(customer.phone || '').toLowerCase()
+      return name.includes(query) || document.includes(query) || phone.includes(query)
+    })
+  }, [customers, customerPickerSearch])
+
+  useEffect(() => {
+    if (!customerDialogOpen) return
+    const previousOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => {
+      document.body.style.overflow = previousOverflow
+    }
+  }, [customerDialogOpen])
+
+  const previousCartLengthRef = useRef(0)
+  useEffect(() => {
+    const previousLength = previousCartLengthRef.current
+    previousCartLengthRef.current = cart.length
+    if (!isCompactPosViewport) return
+    if (previousLength === 0 && cart.length > 0) {
+      setIsMobileCartOpen(true)
+    }
+  }, [cart.length, isCompactPosViewport])
 
   const projectedCostTotal = useMemo(() => {
     if (!canViewProjectedProfit) return 0
@@ -2044,7 +2092,9 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
 
       // Reset and close modal
       setNewCustomer({ name: '', document: '', phone: '', email: '', address: '' })
-      setIsCustomerModalOpen(false)
+      setCustomerDialogOpen(false)
+      setCustomerDialogView('pick')
+      setCustomerPickerSearch('')
       alert('Cliente creado y seleccionado')
     } catch (err) {
       console.error('Error creating customer:', err)
@@ -2054,14 +2104,246 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
     }
   }
 
+  const openCustomerDialog = () => {
+    setCustomerDialogView('pick')
+    setCustomerPickerSearch('')
+    setCustomerDialogOpen(true)
+  }
+
+  const closeCustomerDialog = () => {
+    setCustomerDialogOpen(false)
+    setCustomerDialogView('pick')
+    setCustomerPickerSearch('')
+  }
+
+  const pickCustomerFromDialog = (customerId: number) => {
+    setSelectedCustomer(customerId)
+    closeCustomerDialog()
+  }
+
+  const renderCustomerPickerButton = (extraClass = '') => (
+    <div className={`pos-cart-customer${extraClass ? ` ${extraClass}` : ''}`}>
+      <button
+        type="button"
+        className="pos-cart-customer-btn"
+        onClick={openCustomerDialog}
+      >
+        <span className="pos-cart-customer-btn-text">
+          <span className="pos-cart-customer-btn-kicker">Cliente</span>
+          <span className={`pos-cart-customer-btn-value${selectedCustomerRow?.name ? '' : ' is-placeholder'}`}>
+            {selectedCustomerRow?.name?.trim() || 'Seleccionar o agregar cliente'}
+          </span>
+        </span>
+        <span className="pos-cart-customer-btn-chevron" aria-hidden="true">›</span>
+      </button>
+    </div>
+  )
+
+  const renderCustomerPickerWindow = () => (
+    <div
+      className="pos-customer-dialog-overlay pos-modal-overlay--locked"
+      onClick={closeCustomerDialog}
+    >
+      <div
+        className="pos-customer-dialog"
+        role="dialog"
+        aria-labelledby="pos-customer-dialog-title"
+        aria-modal="true"
+        onClick={event => event.stopPropagation()}
+      >
+        <header className="pos-customer-dialog-head">
+          <div className="pos-customer-dialog-head-text">
+            <h2 id="pos-customer-dialog-title" className="pos-customer-dialog-title">
+              {customerDialogView === 'create' ? 'Nuevo cliente' : 'Cliente de la venta'}
+            </h2>
+            <p className="pos-customer-dialog-sub">
+              {customerDialogView === 'create'
+                ? 'Registra un cliente y quedará seleccionado para esta venta.'
+                : 'Busca en la lista o agrega uno nuevo.'}
+            </p>
+          </div>
+          <button type="button" className="pos-customer-dialog-close" onClick={closeCustomerDialog}>
+            Cerrar
+          </button>
+        </header>
+
+        {customerDialogView === 'pick' ? (
+          <>
+            <div className="pos-customer-dialog-body">
+              <input
+                type="search"
+                className="pos-customer-picker-search"
+                placeholder="Buscar por nombre, documento o teléfono..."
+                value={customerPickerSearch}
+                onChange={event => setCustomerPickerSearch(event.target.value)}
+                autoFocus
+              />
+              <div className="pos-customer-picker-list">
+                {filteredCustomersForPicker.length === 0 ? (
+                  <p className="pos-customer-picker-empty">No hay clientes que coincidan.</p>
+                ) : (
+                  filteredCustomersForPicker.map(customer => (
+                    <button
+                      key={customer.id}
+                      type="button"
+                      className={`pos-customer-picker-item${selectedCustomer === customer.id ? ' is-selected' : ''}`}
+                      onClick={() => pickCustomerFromDialog(customer.id)}
+                    >
+                      <span className="pos-customer-picker-item-name">{customer.name}</span>
+                      {(customer.document || customer.phone) && (
+                        <span className="pos-customer-picker-item-meta">
+                          {[customer.document, customer.phone].filter(Boolean).join(' · ')}
+                        </span>
+                      )}
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+            <footer className="pos-customer-dialog-foot">
+              <button
+                type="button"
+                className="primary-btn pos-customer-dialog-foot-btn"
+                onClick={() => setCustomerDialogView('create')}
+              >
+                Agregar nuevo cliente
+              </button>
+              {selectedCustomer ? (
+                <button
+                  type="button"
+                  className="secondary-btn pos-customer-dialog-foot-btn"
+                  onClick={() => setSelectedCustomer(null)}
+                >
+                  Quitar cliente seleccionado
+                </button>
+              ) : null}
+            </footer>
+          </>
+        ) : (
+          <form className="pos-customer-dialog-body pos-customer-dialog-body--form" onSubmit={handleCreateCustomer}>
+            <button
+              type="button"
+              className="secondary-btn pos-customer-dialog-back"
+              onClick={() => setCustomerDialogView('pick')}
+            >
+              Volver a la lista
+            </button>
+            <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+              <div>
+                <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Nombre *</label>
+                <input
+                  required
+                  value={newCustomer.name}
+                  onChange={e => setNewCustomer({ ...newCustomer, name: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: 10,
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg)',
+                    color: 'var(--text)',
+                    outline: 'none'
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Documento / RUT</label>
+                <input
+                  value={newCustomer.document}
+                  onChange={e => setNewCustomer({ ...newCustomer, document: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: 10,
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg)',
+                    color: 'var(--text)',
+                    outline: 'none'
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Teléfono</label>
+                <input
+                  value={newCustomer.phone}
+                  onChange={e => setNewCustomer({ ...newCustomer, phone: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: 10,
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg)',
+                    color: 'var(--text)',
+                    outline: 'none'
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Email</label>
+                <input
+                  type="email"
+                  value={newCustomer.email}
+                  onChange={e => setNewCustomer({ ...newCustomer, email: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: 10,
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg)',
+                    color: 'var(--text)',
+                    outline: 'none'
+                  }}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Dirección</label>
+                <input
+                  value={newCustomer.address}
+                  onChange={e => setNewCustomer({ ...newCustomer, address: e.target.value })}
+                  style={{
+                    width: '100%',
+                    padding: 10,
+                    borderRadius: 8,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg)',
+                    color: 'var(--text)',
+                    outline: 'none'
+                  }}
+                />
+              </div>
+            </div>
+            <footer className="pos-customer-dialog-foot pos-customer-dialog-foot--form">
+              <button
+                type="button"
+                onClick={closeCustomerDialog}
+                disabled={loading}
+                className="secondary-btn pos-customer-dialog-foot-btn"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={loading}
+                className="primary-btn pos-customer-dialog-foot-btn"
+              >
+                {loading ? 'Guardando...' : 'Guardar y seleccionar'}
+              </button>
+            </footer>
+          </form>
+        )}
+      </div>
+    </div>
+  )
+
   return (
+    <>
     <div className="pos-container">
       <button
         type="button"
         className="pos-mobile-cart-toggle"
         onClick={() => setIsMobileCartOpen(true)}
       >
-        <span>{isQuoteMode ? 'Cotización' : 'Carrito'}</span>
+        <span>{isQuoteMode ? 'Cotización' : 'Carrito y cliente'}</span>
         <strong>{cart.length}</strong>
       </button>
 
@@ -2472,31 +2754,10 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
                 </button>
               </div>
             </div>
-            <div className="pos-cart-customer">
-              <select
-                className="pos-cart-customer-select"
-                value={selectedCustomer || ''}
-                onChange={e => setSelectedCustomer(e.target.value ? Number(e.target.value) : null)}
-              >
-                <option value="">Cliente (obligatorio para enviar a caja)</option>
-                {customers.map(c => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() => setIsCustomerModalOpen(true)}
-                className="icon-btn primary"
-                title="Agregar cliente"
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <line x1="12" y1="5" x2="12" y2="19" />
-                  <line x1="5" y1="12" x2="19" y2="12" />
-                </svg>
-              </button>
-            </div>
           </>
         )}
+
+        {showCustomerPickerAtTop && renderCustomerPickerButton()}
 
         {showCartItemsPanel && (
           <div className="pos-cart-items" style={{ flex: 1, minHeight: 0, overflowY: 'auto' }}>
@@ -2695,6 +2956,8 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
               </div>
             )
           )}
+
+          {showCustomerPickerInSummary && renderCustomerPickerButton('pos-cart-customer--summary')}
 
           {shouldCollapsePhonePayment && (
             <div className="pos-phone-payment-toggle">
@@ -3205,160 +3468,6 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
         </div>
       )}
 
-      {/* Customer Modal */}
-      {isCustomerModalOpen && (
-        <div
-          className="modal-overlay pos-modal-overlay--locked"
-          style={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: 'rgba(0,0,0,0.5)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          zIndex: 1000
-        }}>
-          <div
-            className="modal-content"
-            onClick={e => e.stopPropagation()}
-            style={{
-            backgroundColor: 'var(--modal)',
-            padding: 24,
-            borderRadius: 16,
-            width: '100%',
-            maxWidth: 500,
-            boxShadow: '0 4px 6px rgba(0,0,0,0.1)',
-            border: '1px solid var(--border)',
-            color: 'var(--text)'
-          }}>
-            <h2 style={{ marginTop: 0, marginBottom: 24 }}>Nuevo Cliente</h2>
-            <form onSubmit={handleCreateCustomer}>
-              <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Nombre *</label>
-                  <input
-                    required
-                    value={newCustomer.name}
-                    onChange={e => setNewCustomer({ ...newCustomer, name: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--border)',
-                      background: 'var(--bg)',
-                      color: 'var(--text)',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Documento / RUT</label>
-                  <input
-                    value={newCustomer.document}
-                    onChange={e => setNewCustomer({ ...newCustomer, document: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--border)',
-                      background: 'var(--bg)',
-                      color: 'var(--text)',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Teléfono</label>
-                  <input
-                    value={newCustomer.phone}
-                    onChange={e => setNewCustomer({ ...newCustomer, phone: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--border)',
-                      background: 'var(--bg)',
-                      color: 'var(--text)',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Email</label>
-                  <input
-                    type="email"
-                    value={newCustomer.email}
-                    onChange={e => setNewCustomer({ ...newCustomer, email: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--border)',
-                      background: 'var(--bg)',
-                      color: 'var(--text)',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-                <div>
-                  <label style={{ display: 'block', marginBottom: 8, fontSize: '0.9rem', color: 'var(--muted)' }}>Dirección</label>
-                  <input
-                    value={newCustomer.address}
-                    onChange={e => setNewCustomer({ ...newCustomer, address: e.target.value })}
-                    style={{
-                      width: '100%',
-                      padding: 10,
-                      borderRadius: 8,
-                      border: '1px solid var(--border)',
-                      background: 'var(--bg)',
-                      color: 'var(--text)',
-                      outline: 'none'
-                    }}
-                  />
-                </div>
-              </div>
-              <div className="modal-footer" style={{ marginTop: 24, display: 'flex', justifyContent: 'flex-end', gap: 12 }}>
-                <button
-                  type="button"
-                  onClick={() => setIsCustomerModalOpen(false)}
-                  disabled={loading}
-                  style={{
-                    padding: '10px 16px',
-                    background: 'transparent',
-                    border: '1px solid var(--border)',
-                    borderRadius: 8,
-                    color: 'var(--text)',
-                    cursor: loading ? 'not-allowed' : 'pointer',
-                    opacity: loading ? 0.7 : 1
-                  }}
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={loading}
-                  style={{
-                    padding: '10px 16px',
-                    backgroundColor: 'var(--accent)',
-                    color: 'var(--accent-contrast)',
-                    border: 'none',
-                    borderRadius: 8,
-                    fontWeight: 700,
-                    cursor: loading ? 'not-allowed' : 'pointer',
-                    opacity: loading ? 0.7 : 1
-                  }}
-                >
-                  {loading ? 'Guardando...' : 'Guardar y Seleccionar'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
       {isServerDraftsOpen && (
         <div className="modal-overlay" style={{
           position: 'fixed',
@@ -3794,5 +3903,7 @@ export default function POS({ mode = 'sale' }: { mode?: POSMode }) {
         }}
       />
     </div>
+    {customerDialogOpen ? createPortal(renderCustomerPickerWindow(), document.body) : null}
+    </>
   )
 }
